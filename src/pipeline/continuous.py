@@ -104,6 +104,7 @@ class ContinuousPipeline:
         self.batch_size = batch_size
         self.graph_enabled = graph_enabled
         self.incremental = incremental
+        self._db_path = db_path
         self.raw_documents = RawDocumentRepository(db_path)
         self.knowledge_units = KnowledgeUnitRepository(db_path)
         self.entity_repo = EntityRepository(db_path)
@@ -161,7 +162,7 @@ class ContinuousPipeline:
             if self._embedding_provider is None:
                 return None
             from src.retrieval.vector_index import VectorIndex
-            return VectorIndex("data/news.db", self._embedding_provider)
+            return VectorIndex(self._db_path, self._embedding_provider)
         except Exception:
             logger.info("Vector index disabled (no embedding config)")
             return None

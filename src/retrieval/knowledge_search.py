@@ -84,7 +84,14 @@ class KnowledgeSearcher:
         db_path: str = "data/news.db",
         extractor: KnowledgeExtractor | None = None,
         reranker: RerankProvider | None = None,
+        *,
+        online: bool | None = None,
     ):
+        use_online = (
+            online
+            if online is not None
+            else os.environ.get("KNOWLEDGE_SERVE_MODE", "") == "1"
+        )
         self.units = KnowledgeUnitRepository(db_path)
         self.entities = EntityRepository(db_path)
         self.clusters = EventClusterRepository(
@@ -101,14 +108,21 @@ class KnowledgeSearcher:
         # None (unset config / KNOWLEDGE_RERANK_DISABLED=1) is a supported
         # degraded mode — weighted-fusion ordering is used, with an explicit
         # warning surfaced per query (no silent degradation).
-        self.reranker: RerankProvider | None = reranker or try_create_reranker()
+        self.reranker: RerankProvider | None = (
+            reranker if reranker is not None else try_create_reranker(online=use_online)
+        )
         # Dense retrieval (optional — graceful degradation, warned per query)
         self._vector_index: VectorIndex | None = None
         try:
-            from src.retrieval.embedding import OpenAICompatEmbedding
+            from src.retrieval.embedding import EmbeddingProvider, OpenAICompatEmbedding
             from src.retrieval.vector_index import VectorIndex as _VI
 
-            provider = OpenAICompatEmbedding()
+            provider: EmbeddingProvider = OpenAICompatEmbedding(online=use_online)
+            if use_online:
+                from src.retrieval.resilience import CachedEmbeddingProvider
+
+                cache_max = int(os.environ.get("EMBEDDING_CACHE_MAXSIZE", "4096"))
+                provider = CachedEmbeddingProvider(provider, maxsize=cache_max)
             idx = _VI(db_path, provider)
             if idx.is_available():
                 self._vector_index = idx

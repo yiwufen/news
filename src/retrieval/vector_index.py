@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 import faiss
@@ -18,6 +19,32 @@ logger = logging.getLogger(__name__)
 
 _INDEX_FILE = "faiss.index"
 _ID_MAP_FILE = "id_map.json"
+
+
+@dataclass(frozen=True)
+class _VectorSnapshot:
+    """Immutable point-in-time view of FAISS index and ID maps.
+
+    Read paths grab a single reference to ``self._snapshot`` and never observe
+    torn state between ``index`` and ``id_map`` during background reloads.
+    """
+
+    index: faiss.Index | None
+    id_map: dict[int, str]
+    reverse_map: dict[str, int]
+    dim: int | None
+    next_id: int
+    mtime: float | None
+
+
+_EMPTY_SNAPSHOT = _VectorSnapshot(
+    index=None,
+    id_map={},
+    reverse_map={},
+    dim=None,
+    next_id=0,
+    mtime=None,
+)
 
 
 def build_embedding_text(unit: KnowledgeUnit) -> str:
@@ -55,17 +82,38 @@ class VectorIndex:
     def __init__(self, db_path: str, provider: EmbeddingProvider) -> None:
         self._vec_dir = Path(db_path).parent / "vector_db"
         self._provider = provider
-        self._dim: int | None = None
 
-        # State loaded lazily
-        self._index: faiss.Index | None = None
-        self._id_map: dict[int, str] = {}  # int64 → ku_id
-        self._reverse_map: dict[str, int] = {}  # ku_id → int64
-        self._next_id: int = 0
+        # Immutable snapshot swapped atomically under self._lock on load/reload.
+        self._snapshot: _VectorSnapshot = _EMPTY_SNAPSHOT
+        self._loaded: bool = False
 
         # Concurrency: protect lazy load + mtime-driven reload.
         self._lock = threading.Lock()
-        self._loaded_index_mtime: float | None = None
+
+    # Back-compat properties for internal callers/tests inspecting state.
+    @property
+    def _index(self) -> faiss.Index | None:
+        return self._snapshot.index
+
+    @property
+    def _id_map(self) -> dict[int, str]:
+        return self._snapshot.id_map
+
+    @property
+    def _reverse_map(self) -> dict[str, int]:
+        return self._snapshot.reverse_map
+
+    @property
+    def _dim(self) -> int | None:
+        return self._snapshot.dim
+
+    @property
+    def _next_id(self) -> int:
+        return self._snapshot.next_id
+
+    @property
+    def _loaded_index_mtime(self) -> float | None:
+        return self._snapshot.mtime
 
     # ------------------------------------------------------------------
     # Persistence helpers
@@ -85,94 +133,114 @@ class VectorIndex:
         except OSError:
             return None
 
-    def _load(self) -> None:
+    def _load(self) -> _VectorSnapshot:
         """Load existing index and ID map from disk (if present).
 
-        Thread-safe double-checked locking. Records the on-disk index mtime so
-        the caller can detect subsequent updates and trigger a reload.
+        Thread-safe double-checked locking. Publishes a complete immutable
+        ``_VectorSnapshot`` atomically so concurrent readers never observe
+        ``index=None`` or mismatched ``index``/``id_map`` pairs.
         """
-        if self._index is not None:
-            return
+        if self._loaded and self._snapshot.index is not None:
+            return self._snapshot
 
         with self._lock:
-            if self._index is not None:
-                return
-            self._load_locked()
+            if self._loaded and self._snapshot.index is not None:
+                return self._snapshot
+            return self._load_locked()
 
-    def _load_locked(self) -> None:
-        """Perform the actual disk read. Caller must hold ``self._lock``."""
+    def _load_locked(self) -> _VectorSnapshot:
+        """Perform disk read and atomically swap ``self._snapshot``."""
         current_mtime = self._index_mtime()
 
+        idx: faiss.Index | None = None
+        dim: int | None = None
         if self._index_path().exists():
-            idx = faiss.read_index(str(self._index_path()))
-            assert idx is not None
-            self._index = idx
-            self._dim = idx.d
-            logger.info("Loaded FAISS index (%d vectors)", idx.ntotal)
-        else:
-            self._index = None
-            self._dim = None
+            loaded_idx = faiss.read_index(str(self._index_path()))
+            assert loaded_idx is not None
+            idx = loaded_idx
+            dim = loaded_idx.d
+            logger.info("Loaded FAISS index (%d vectors)", loaded_idx.ntotal)
 
+        id_map: dict[int, str] = {}
+        reverse_map: dict[str, int] = {}
+        next_id = 0
         if self._id_map_path().exists():
-            raw: dict[str, str] = json.loads(self._id_map_path().read_text(encoding="utf-8"))
-            self._id_map = {int(k): v for k, v in raw.items()}
-            self._reverse_map = {v: k for k, v in self._id_map.items()}
-            self._next_id = max(self._id_map.keys(), default=-1) + 1
-        else:
-            self._id_map = {}
-            self._reverse_map = {}
-            self._next_id = 0
+            raw: dict[str, str] = json.loads(
+                self._id_map_path().read_text(encoding="utf-8")
+            )
+            id_map = {int(k): v for k, v in raw.items()}
+            reverse_map = {v: k for k, v in id_map.items()}
+            next_id = max(id_map.keys(), default=-1) + 1
 
-        self._loaded_index_mtime = current_mtime
+        snap = _VectorSnapshot(
+            index=idx,
+            id_map=id_map,
+            reverse_map=reverse_map,
+            dim=dim,
+            next_id=next_id,
+            mtime=current_mtime,
+        )
+        self._snapshot = snap
+        self._loaded = True
+        return snap
 
-    def _maybe_reload_locked(self) -> None:
+    def _maybe_reload_locked(self) -> _VectorSnapshot:
         """Reload if the on-disk index changed since the last load.
 
-        Caller must hold ``self._lock``. Cheap mtime check; only does an actual
-        reload when the file was updated (e.g. offline ingestion rebuilt it).
+        Caller must hold ``self._lock``. Never clears the live snapshot before
+        the replacement snapshot is fully constructed in memory.
         """
-        if self._loaded_index_mtime is None and self._index is None:
-            self._load_locked()
-            return
+        snap = self._snapshot
+        if not self._loaded or (snap.mtime is None and snap.index is None):
+            return self._load_locked()
 
         current_mtime = self._index_mtime()
-        if current_mtime != self._loaded_index_mtime:
+        if current_mtime != snap.mtime:
             logger.info(
                 "FAISS index changed on disk (mtime %s → %s), reloading",
-                self._loaded_index_mtime,
+                snap.mtime,
                 current_mtime,
             )
-            self._index = None
-            self._load_locked()
+            return self._load_locked()
+        return snap
 
-    def _ensure_fresh(self) -> None:
-        """Ensure the in-memory index reflects the latest on-disk file.
+    def _ensure_fresh(self) -> _VectorSnapshot:
+        """Return a fresh, immutable snapshot of the on-disk index.
 
         Entry point for read paths: cheap when the file is unchanged (one
-        ``stat`` + lock-free early return), reloads only when mtime changes.
+        ``stat`` + lock-free early return), reloads atomically when mtime changes.
         """
-        if self._index is None:
-            self._load()
-            return
-        if self._index_mtime() == self._loaded_index_mtime:
-            return
+        snap = self._snapshot
+        if not self._loaded or snap.index is None:
+            return self._load()
+        if self._index_mtime() == snap.mtime:
+            return snap
         with self._lock:
-            self._maybe_reload_locked()
+            return self._maybe_reload_locked()
 
     def _save(self) -> None:
-        """Persist current index and ID map to disk atomically."""
-        if self._index is None:
+        """Persist current index and ID map to disk atomically.
+
+        Replaces ``id_map.json`` BEFORE ``faiss.index`` because readers watch
+        ``faiss.index`` mtime as the reload trigger — guaranteeing that once a
+        reader observes the new mtime, the matching ``id_map.json`` is already
+        committed on disk.
+        """
+        snap = self._snapshot
+        if snap.index is None:
             return
         self._vec_dir.mkdir(parents=True, exist_ok=True)
-        # Write to temp files, then atomic rename
+        # Write to temp files, then atomic rename (id_map first, index second)
         idx_tmp = str(self._index_path()) + ".tmp"
         idmap_tmp = str(self._id_map_path()) + ".tmp"
         try:
-            faiss.write_index(self._index, idx_tmp)
-            raw = {str(k): v for k, v in self._id_map.items()}
-            Path(idmap_tmp).write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
-            os.replace(idx_tmp, str(self._index_path()))
+            faiss.write_index(snap.index, idx_tmp)
+            raw = {str(k): v for k, v in snap.id_map.items()}
+            Path(idmap_tmp).write_text(
+                json.dumps(raw, ensure_ascii=False), encoding="utf-8"
+            )
             os.replace(idmap_tmp, str(self._id_map_path()))
+            os.replace(idx_tmp, str(self._index_path()))
         except Exception:
             # Clean up temp files on failure
             for tmp in (idx_tmp, idmap_tmp):
@@ -181,8 +249,15 @@ class VectorIndex:
                 except OSError:
                     pass
             raise
-        # Refresh mtime after write so subsequent _ensure_fresh doesn't reload.
-        self._loaded_index_mtime = self._index_mtime()
+        # Refresh mtime in snapshot so subsequent _ensure_fresh doesn't reload.
+        self._snapshot = _VectorSnapshot(
+            index=snap.index,
+            id_map=snap.id_map,
+            reverse_map=snap.reverse_map,
+            dim=snap.dim,
+            next_id=snap.next_id,
+            mtime=self._index_mtime(),
+        )
 
     def _create_index(self, dim: int) -> faiss.Index:
         """Create a new FAISS IndexIDMap wrapping IndexFlatIP."""
@@ -198,49 +273,64 @@ class VectorIndex:
         if not units:
             return 0
 
-        self._load()
+        snap = self._load()
 
-        new_units = [u for u in units if u.ku_id not in self._reverse_map]
+        new_units = [u for u in units if u.ku_id not in snap.reverse_map]
         if not new_units:
             return 0
+
+        idx = snap.index
+        dim = snap.dim
+        id_map = dict(snap.id_map)
+        reverse_map = dict(snap.reverse_map)
+        next_id = snap.next_id
 
         total_indexed = 0
         for i in range(0, len(new_units), batch_size):
             batch = new_units[i : i + batch_size]
             texts = [build_embedding_text(u) for u in batch]
             vectors = self._provider.embed(texts)
-            dim = len(vectors[0])
+            batch_dim = len(vectors[0])
 
-            if self._index is None:
-                self._dim = dim
-                self._index = self._create_index(dim)
+            if idx is None:
+                dim = batch_dim
+                idx = self._create_index(batch_dim)
 
             arr = np.array(vectors, dtype=np.float32)
             faiss.normalize_L2(arr)
 
             ids = np.array(
-                [self._next_id + j for j in range(len(batch))],
+                [next_id + j for j in range(len(batch))],
                 dtype=np.int64,
             )
-            assert self._index is not None
-            self._index.add_with_ids(arr, ids)  # type: ignore[call-arg]
+            idx.add_with_ids(arr, ids)  # type: ignore[call-arg]
 
             for j, unit in enumerate(batch):
                 int_id = int(ids[j])
-                self._id_map[int_id] = unit.ku_id
-                self._reverse_map[unit.ku_id] = int_id
-            self._next_id += len(batch)
+                id_map[int_id] = unit.ku_id
+                reverse_map[unit.ku_id] = int_id
+            next_id += len(batch)
 
             total_indexed += len(batch)
             logger.info("Indexed %d/%d vectors", total_indexed, len(new_units))
 
+        with self._lock:
+            self._snapshot = _VectorSnapshot(
+                index=idx,
+                id_map=id_map,
+                reverse_map=reverse_map,
+                dim=dim,
+                next_id=next_id,
+                mtime=snap.mtime,
+            )
+            self._loaded = True
         self._save()
         return total_indexed
 
     def search(self, query_text: str, *, top_k: int = 20) -> list[tuple[str, float]]:
         """Cosine similarity search. Returns (ku_id, similarity) sorted desc."""
-        self._ensure_fresh()
-        if self._index is None or self._index.ntotal == 0:
+        snap = self._ensure_fresh()
+        if snap.index is None or snap.index.ntotal == 0:
             return []
 
         query_vectors = self._provider.embed([query_text])
@@ -250,14 +340,14 @@ class VectorIndex:
         q = np.array([query_vectors[0]], dtype=np.float32)
         faiss.normalize_L2(q)
 
-        k = min(top_k, self._index.ntotal)
-        distances, indices = self._index.search(q, k)  # type: ignore[call-arg]
+        k = min(top_k, snap.index.ntotal)
+        distances, indices = snap.index.search(q, k)  # type: ignore[call-arg]
 
         results: list[tuple[str, float]] = []
         for score, idx in zip(distances[0], indices[0]):
             if idx == -1:
                 continue
-            ku_id = self._id_map.get(int(idx))
+            ku_id = snap.id_map.get(int(idx))
             if ku_id is not None:
                 results.append((ku_id, float(score)))
         return results
@@ -270,14 +360,14 @@ class VectorIndex:
         candidate, not just the globally nearest ones. KU ids missing from the
         index are simply absent from the returned dict.
         """
-        self._ensure_fresh()
-        if self._index is None or self._index.ntotal == 0:
+        snap = self._ensure_fresh()
+        if snap.index is None or snap.index.ntotal == 0:
             return {}
 
         id_to_ku: dict[int, str] = {}
         int_ids: list[int] = []
         for ku_id in ku_ids:
-            int_id = self._reverse_map.get(ku_id)
+            int_id = snap.reverse_map.get(ku_id)
             if int_id is not None:
                 id_to_ku[int_id] = ku_id
                 int_ids.append(int_id)
@@ -296,12 +386,11 @@ class VectorIndex:
         # through the wrapped flat index directly: id_map maps internal
         # position → external id, invert it once and reconstruct from the
         # inner IndexFlatIP, which always supports reconstruct.
-        inner = self._index.index  # type: ignore[attr-defined]
-        external_ids = faiss.vector_to_array(self._index.id_map)  # type: ignore[attr-defined]
+        inner = snap.index.index  # type: ignore[attr-defined]
+        external_ids = faiss.vector_to_array(snap.index.id_map)  # type: ignore[attr-defined]
         internal_of = {int(ext): pos for pos, ext in enumerate(external_ids)}
         missing = [i for i in int_ids if i not in internal_of]
         if missing:
-            # Stale reverse map (index reloaded/rebuilt under us) — drop them.
             int_ids = [i for i in int_ids if i in internal_of]
             if not int_ids:
                 return {}
@@ -318,14 +407,14 @@ class VectorIndex:
         return {id_to_ku[i]: float(s) for i, s in zip(int_ids, scores)}
 
     def is_available(self) -> bool:
-        self._ensure_fresh()
-        return self._index is not None and self._index.ntotal > 0
+        snap = self._ensure_fresh()
+        return snap.index is not None and snap.index.ntotal > 0
 
     def indexed_count(self) -> int:
-        self._ensure_fresh()
-        if self._index is None:
+        snap = self._ensure_fresh()
+        if snap.index is None:
             return 0
-        return self._index.ntotal
+        return snap.index.ntotal
 
     def rebuild(self, units: list[KnowledgeUnit]) -> int:
         """Full rebuild: drop and re-index all."""
@@ -337,10 +426,7 @@ class VectorIndex:
 
         # Reset in-memory state
         with self._lock:
-            self._index = None
-            self._id_map = {}
-            self._reverse_map = {}
-            self._next_id = 0
-            self._loaded_index_mtime = None
+            self._snapshot = _EMPTY_SNAPSHOT
+            self._loaded = False
 
         return self.index_units(units)
