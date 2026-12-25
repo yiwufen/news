@@ -601,3 +601,111 @@ def get_mcp_intent_breakdown(db_path: str, days: int = 7) -> list[dict[str, Any]
             [f"-{days} days"],
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def has_mcp_call_log(db_path: str) -> bool:
+    """Return True iff *db_path* exists and contains an ``mcp_call_log`` table."""
+    from pathlib import Path
+
+    if not Path(db_path).exists():
+        return False
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='mcp_call_log'"
+        ).fetchone()
+        return row is not None
+
+
+def get_mcp_caller_breakdown(db_path: str, days: int = 7) -> list[dict[str, Any]]:
+    """Return per-caller call counts for the last N days."""
+    with _connect(db_path) as conn:
+        exists = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='mcp_call_log'"
+        ).fetchone()
+        if not exists:
+            return []
+        cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(mcp_call_log)").fetchall()
+        }
+        if "caller_id" not in cols:
+            total = conn.execute(
+                "SELECT COUNT(*) FROM mcp_call_log WHERE created_at >= date('now', ?)",
+                [f"-{days} days"],
+            ).fetchone()[0]
+            return [{"caller_id": "default", "cnt": total}] if total else []
+        rows = conn.execute(
+            """
+            SELECT
+                COALESCE(NULLIF(caller_id, ''), 'default') AS caller_id,
+                COUNT(*) AS cnt
+            FROM mcp_call_log
+            WHERE created_at >= date('now', ?)
+            GROUP BY COALESCE(NULLIF(caller_id, ''), 'default')
+            ORDER BY cnt DESC
+            """,
+            [f"-{days} days"],
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_mcp_observability_summary(db_path: str, days: int = 7) -> dict[str, Any]:
+    """Return p50/p95 latency, cache hit rate, and degraded call count."""
+    empty: dict[str, Any] = {
+        "p50_duration_ms": None,
+        "p95_duration_ms": None,
+        "cache_hit_rate": 0.0,
+        "degraded_calls": 0,
+    }
+    with _connect(db_path) as conn:
+        exists = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='mcp_call_log'"
+        ).fetchone()
+        if not exists:
+            return empty
+        cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(mcp_call_log)").fetchall()
+        }
+        durations = [
+            float(r[0])
+            for r in conn.execute(
+                """
+                SELECT duration_ms
+                FROM mcp_call_log
+                WHERE created_at >= date('now', ?) AND duration_ms IS NOT NULL
+                ORDER BY duration_ms ASC
+                """,
+                [f"-{days} days"],
+            ).fetchall()
+        ]
+        if not durations:
+            return empty
+
+        def _pct(sorted_vals: list[float], q: float) -> float:
+            idx = int(round((len(sorted_vals) - 1) * q))
+            return sorted_vals[max(0, min(idx, len(sorted_vals) - 1))]
+
+        cache_hit_rate = 0.0
+        degraded_calls = 0
+        if "cache_hit" in cols and "degraded" in cols:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN cache_hit = 1 THEN 1 ELSE 0 END) AS hits,
+                    SUM(CASE WHEN degraded = 1 THEN 1 ELSE 0 END) AS degs
+                FROM mcp_call_log
+                WHERE created_at >= date('now', ?)
+                """,
+                [f"-{days} days"],
+            ).fetchone()
+            total = int(row["total"] or 0)
+            if total > 0:
+                cache_hit_rate = round(float(row["hits"] or 0) / total, 4)
+                degraded_calls = int(row["degs"] or 0)
+
+        return {
+            "p50_duration_ms": _pct(durations, 0.50),
+            "p95_duration_ms": _pct(durations, 0.95),
+            "cache_hit_rate": cache_hit_rate,
+            "degraded_calls": degraded_calls,
+        }

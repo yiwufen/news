@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema_version": "1.0.0",
+  "description": "Shared canonical contract between news (upstream KG & marketdata MCP) and downstream consumers (e.g. fin-trace).",
+  "event_types": [
+    "financial_performance",
+    "restructuring",
+    "ipo",
+    "shareholding_change",
+    "equity_pledge",
+    "dividend",
+    "company_establishment",
+    "investment",
+    "product_launch",
+    "business_strategy",
+    "executive_change",
+    "debt_default",
+    "legal_proceeding",
+    "risk_warning",
+    "stock_price_change",
+    "price_change",
+    "sector_performance",
+    "market_analysis",
+    "industry_analysis",
+    "rating_change",
+    "regulatory_action",
+    "sanction",
+    "policy_announcement",
+    "economic_data",
+    "trade_data",
+    "diplomatic_event",
+    "military_action",
+    "political_statement",
+    "strategic_cooperation",
+    "disclosure",
+    "meeting",
+    "non_financial"
+  ],
+  "intents": [
+    "ENTITY_TIMELINE",
+    "ENTITY_OVERVIEW",
+    "RELATIONSHIP_QUERY",
+    "COMPARATIVE_ANALYSIS",
+    "EVENT_ANALYSIS",
+    "TOPIC_RESEARCH"
+  ],
+  "edge_roles": [
+    "subject",
+    "object"
+  ],
+  "edge_scopes": [
+    "corporate",
+    "environment"
+  ],
+  "direct_edge_types": [
+    "OWNERSHIP",
+    "GOVERNANCE",
+    "COMMERCIAL",
+    "RISK"
+  ],
+  "mcp_tools": {
+    "knowledge": [
+      "search_knowledge",
+      "expand_graph_detail"
+    ],
+    "marketdata": [
+      "search_stocks",
+      "get_stock_quotes",
+      "get_stock_history"
+    ]
+  },
+  "limits": {
+    "hops_min": 1,
+    "hops_max": 5,
+    "top_k_min": 1,
+    "top_k_max": 100,
+    "time_range_format": "YYYY-MM-DD:YYYY-MM-DD",
+    "quotes_max_symbols": 50,
+    "history_max_limit": 500
+  },
+  "error_payload": {
+    "transport_is_error": false,
+    "field": "error"
+  }
+}

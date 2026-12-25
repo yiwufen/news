@@ -136,3 +136,8 @@ class MCPStatsResponse(BaseModel):
     daily: list[MCPDailyStats]
     total_calls: int
     period_days: int
+    by_caller: dict[str, int] = {}
+    p50_duration_ms: float | None = None
+    p95_duration_ms: float | None = None
+    cache_hit_rate: float = 0.0
+    degraded_calls: int = 0
