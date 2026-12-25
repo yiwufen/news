@@ -26,6 +26,7 @@ from src.knowledge_base import (
     RawDocument,
     RawDocumentRepository,
     adapt_article_to_raw_document,
+    bump_corpus_version,
 )
 from src.knowledge_extractor import KnowledgeExtractor
 from src.knowledge_graph_sync import KnowledgeGraphSync
@@ -319,6 +320,19 @@ class ContinuousPipeline:
             except Exception as exc:
                 all_errors.append(f"[graph_prune] {exc}")
                 logger.error(f"Graph prune failed: {exc}")
+
+        if not dry_run and (
+            all_units
+            or total_entities_saved > 0
+            or total_clusters_saved > 0
+            or total_nodes > 0
+            or total_edges > 0
+        ):
+            try:
+                new_ver = bump_corpus_version(self._db_path)
+                logger.info("Bumped corpus_version to %d", new_ver)
+            except Exception as exc:
+                logger.warning("Failed to bump corpus_version: %s", exc)
 
         result = ContinuousRunResult(
             nodes_created=total_nodes,

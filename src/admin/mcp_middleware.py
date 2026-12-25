@@ -15,7 +15,12 @@ _MAX_CALLER_ID_LEN = 64
 
 
 def _extract_caller_id(scope: dict) -> str:
-    """Extract caller identifier from X-Caller-Id header (sanitized)."""
+    """Resolve caller_id: prefer trusted auth-bound state over X-Caller-Id header."""
+    state = scope.get("state")
+    if isinstance(state, dict):
+        trusted = state.get("caller_id")
+        if isinstance(trusted, str) and trusted.strip():
+            return trusted.strip()[:_MAX_CALLER_ID_LEN]
     headers = scope.get("headers") or []
     for raw_key, raw_val in headers:
         if raw_key.lower() == b"x-caller-id":

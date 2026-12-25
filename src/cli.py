@@ -130,7 +130,11 @@ def cmd_serve(args: argparse.Namespace) -> None:
     from src.admin.mcp_logger import MCPCallLogger
     from src.admin.mcp_middleware import MCPCallTrackingMiddleware
     from src.graph.connection import close_connection
-    from src.mcp_server import MCPApiKeyMiddleware, create_server
+    from src.mcp_server import (
+        MCPApiKeyMiddleware,
+        MCPRateLimitMiddleware,
+        create_server,
+    )
     from src.paths import derive_metrics_db_path
 
     # Mark this process as the serve process so retrieval paths use shared
@@ -146,7 +150,10 @@ def cmd_serve(args: argparse.Namespace) -> None:
     starlette_app = server.streamable_http_app()
     metrics_db_path = derive_metrics_db_path(args.db)
     call_logger = MCPCallLogger(metrics_db_path)
+    # Starlette middleware executes LIFO (last added = outermost):
+    # Auth (outermost) -> RateLimit -> CallTracking (innermost) -> FastMCP
     starlette_app.add_middleware(MCPCallTrackingMiddleware, logger=call_logger)
+    starlette_app.add_middleware(MCPRateLimitMiddleware, logger=call_logger)
     starlette_app.add_middleware(MCPApiKeyMiddleware)
 
     # Ensure the shared Neo4j driver is closed and queued call logs are flushed

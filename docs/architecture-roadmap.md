@@ -19,8 +19,8 @@
 
 | 阶段 | 主题 | 主要涉及仓库 | 估算 | 状态 | 核心交付与验收门禁 |
 |---|---|---|---|---|---|
-| **阶段 0** | 契约单源 + 可观测基线 | `news` + `fin-trace` | 2~3 日 | 进行中 | `contracts/v1/` 机器可读契约 + 双端 CI 锁死；`mcp_call_log` 迁出主库并补齐 `caller_id` / `cache_hit` / `degraded` / 分段耗时 |
-| **阶段 1** | `news` 高并发加固与防雪崩 | `news` | 1~1.5 周 | 待开始 | Embedding/Reranker 在线异步连接池 + 429 快速熔断降级；`corpus_version` LRU + Singleflight；分泳道并发隔离 + 多租户 API Key 限流 |
+| **阶段 0** | 契约单源 + 可观测基线 | `news` + `fin-trace` | 2~3 日 | 已完成 | `contracts/v1/` 机器可读契约 + 双端 CI 锁死；`mcp_call_log` 迁出主库并补齐 `caller_id` / `cache_hit` / `degraded` / 分段耗时 |
+| **阶段 1** | `news` 高并发加固与防雪崩 | `news` | 1~1.5 周 | 已完成 | Embedding/Reranker 在线连接池 + 429 快速熔断降级；`VectorIndex` 不可变快照；`corpus_version` 字节有界 LRU + Singleflight；分泳道并发隔离 + 多租户令牌桶限流 |
 | **阶段 2** | 确定性同步平面（双平面解耦） | `news` + `fin-trace` | 1~2 周 | 待开始 | `/api/sync/v1/*` 游标增量事件与直连边端点；`fin-trace` V3.0 告别 31 天按天轮询并打通 Phase 4 间接关联；透传 `edge_role`/`edge_scope` |
 | **阶段 3** | 实体主数据锚定 + 行情融通 | `news` + `fin-trace` | 2 周 | 待开始 | `Entity` 锚定 `marketdata/instruments`（补 `short_name`/`secid`）；`fin-trace` 外层对话路由与公司档案接入行情工具 |
 | **阶段 4** | 信源升维与抽取契约收紧 | `news` + `fin-trace` | 2~3 周 | 待开始 | 接入交易所公告（带真实 `source.url` 与代码）；`entities[].role` 收敛为受控闭集；产品端反馈回流到 `eval` |
@@ -34,24 +34,24 @@
 
 ### 3.1 跨项目契约单源（`contracts/v1/`）
 
-- [ ] 在 `news/contracts/v1/` 建立机器可读契约文件 `kg-contract.json`（JSON Schema / 规范清单），收敛为唯一真源：
+- [x] 在 `news/contracts/v1/` 建立机器可读契约文件 `kg-contract.json`（JSON Schema / 规范清单），收敛为唯一真源：
   - `event_types`：32 类 canonical 英文值闭集（与 `src/schemas/enums.py` 的 `UnitType` 同源校验）
   - `intents`：6 种查询意图（`ENTITY_OVERVIEW` / `ENTITY_TIMELINE` / `RELATIONSHIP_QUERY` / `COMPARATIVE_ANALYSIS` / `EVENT_ANALYSIS` / `TOPIC_RESEARCH`）
   - `edge_roles`（`subject` / `object`）与 `edge_scopes`（`corporate` / `environment`）
   - `mcp_tools`：已暴露的 5 个 MCP 工具名与参数边界（`hops: 1..5`、`top_k: 1..100`、`time_range: YYYY-MM-DD:YYYY-MM-DD`）
   - `error_payload`：确定性错误载荷契约（`isError=false` + `{"error": "..."}`）
-- [ ] `news` 侧新增确定性单元测试，断言 `contracts/v1/kg-contract.json` 与代码真实定义（`UnitType`、`IntentType`、`MAX_HOPS` 等）**逐项一致**，任何漂移直接阻断 CI。
-- [ ] `fin-trace` 侧引入契约副本或同步校验脚本（`contracts/kg-contract.json`），新增单元测试锁定 `src/agent/tools.ts` 的 `EVENT_TYPES`、`config.example.json` 的 `feed_event_types` 均为契约子集/一致，消除人工对照。
+- [x] `news` 侧新增确定性单元测试，断言 `contracts/v1/kg-contract.json` 与代码真实定义（`UnitType`、`IntentType`、`MAX_HOPS` 等）**逐项一致**，任何漂移直接阻断 CI。
+- [x] `fin-trace` 侧引入契约副本或同步校验脚本（`contracts/kg-contract.json`），新增单元测试锁定 `src/agent/tools.ts` 的 `EVENT_TYPES`、`config.example.json` 的 `feed_event_types` 均为契约子集/一致，消除人工对照。
 
 ### 3.2 MCP 可观测基线与日志库解耦
 
-- [ ] **日志库解耦**：[mcp_logger.py](../src/admin/mcp_logger.py) 默认写入独立指标库 `data/metrics.db`（支持显式传参兼容现有单测），不再与离线知识化共享 `data/news.db` 的 SQLite 写锁；`admin` 的 [mcp_stats.py](../src/admin/routers/mcp_stats.py) 同步指向同一指标库（并兼容读旧库或明确切换）。
-- [ ] **扩展可观测字段**（向后兼容增量列迁移）：
+- [x] **日志库解耦**：[mcp_logger.py](../src/admin/mcp_logger.py) 默认写入独立指标库 `data/metrics.db`（支持显式传参兼容现有单测），不再与离线知识化共享 `data/news.db` 的 SQLite 写锁；`admin` 的 [mcp_stats.py](../src/admin/routers/mcp_stats.py) 同步指向同一指标库（并兼容读旧库或明确切换）。
+- [x] **扩展可观测字段**（向后兼容增量列迁移）：
   - `caller_id`：调用方标识（由请求头/Key 派生，缺省 `default`，为阶段 1 多租户限流打基础）
   - `cache_hit`：`0/1`（为阶段 1 缓存命中率评估提供基线）
   - `degraded`：`0/1`（响应含降级/告警标记时记录）
   - `stage_ms`：JSON 文本，记录关键阶段耗时（如 `entity_ms` / `search_ms` / `graph_ms` / `total_ms`）
-- [ ] 更新 `admin` 统计查询接口，支持按 `caller_id` 与耗时分位查看近期调用，不破坏现有 `/api/v1/mcp/stats` 响应兼容。
+- [x] 更新 `admin` 统计查询接口，支持按 `caller_id` 与耗时分位查看近期调用，不破坏现有 `/api/v1/mcp/stats` 响应兼容。
 
 ### 3.3 阶段 0 验收门禁
 
@@ -67,27 +67,28 @@
 
 ### 4.1 在线推理路径异步化与快速熔断降级
 
-- [ ] 拆分 [embedding.py](../src/retrieval/embedding.py) 与 [reranker.py](../src/retrieval/reranker.py) 的**在线查询策略**与**离线批处理策略**：
-  - 在线路径使用共享连接池（`httpx.Client` / `httpx.AsyncClient` keep-alive），设置短超时（如 Embedding ≤ 5s，Reranker ≤ 4s）；
-  - **在线路径严禁 `time.sleep(60)`**：遇 429/5xx/超时立即触发熔断器（冷却窗口可配置），直接降级为 BM25/结构化融合排序并在结果附 `warnings` + `degraded=true`；60s 冷却退避仅保留给离线 `index-vectors`。
-- [ ] `search_knowledge` 对 `ENTITY_TIMELINE`、`expand_graph_detail` 等无需语义重排的快路径确保零外部推理 API 调用。
+- [x] 拆分 [embedding.py](../src/retrieval/embedding.py) 与 [reranker.py](../src/retrieval/reranker.py) 的**在线查询策略**与**离线批处理策略**：
+  - 在线路径使用共享连接池（`httpx.Client` keep-alive），设置短超时（Embedding ≤ 5s，Reranker ≤ 4s）；
+  - **在线路径严禁 `time.sleep(60)`**：遇 429/5xx/超时立即触发熔断器（冷却窗口可配置，Half-Open 单探针防惊群），直接降级为 BM25/结构化融合排序并在结果附 `warnings` + `degraded=true`；60s 冷却退避仅保留给离线 `index-vectors`。
+- [x] `search_knowledge` 对 `ENTITY_TIMELINE`、`expand_graph_detail` 等无需语义重排的快路径确保零外部推理 API 调用。
 
 ### 4.2 `corpus_version` + 三级缓存 + Singleflight
 
-- [ ] 在 [knowledge_base.py](../src/knowledge_base.py) 引入 `kb_meta` 表维护单调递增 `corpus_version`；每次 `run_continuous()` 实际写入新数据提交时原子递增。
-- [ ] 在服务层新增进程内轻量缓存组件：
-  - **结果 LRU 缓存**：Key = `(corpus_version, tool_name, canonical_params)`，参数自动规范化（实体列表去重排序、默认值补齐）；
-  - **Embedding 向量缓存**：`query_text -> vector`（LRU，直接大幅削减外部 Embedding RPM 消耗）；
-  - **Singleflight（并发合并）**：同 Key 并发请求仅放行 1 次回源，其余 `await` 共享同一 Future，正确处理异常传播与单请求取消不连坐。
-- [ ] `serve_singletons.py` 感知 `corpus_version` 变化，避免常驻进程长期持有陈旧内存状态。
+- [x] 在 [knowledge_base.py](../src/knowledge_base.py) 引入 `kb_meta` 表维护单调递增 `corpus_version`；每次 `run_continuous()` 实际写入新数据提交时原子递增。
+- [x] 在服务层新增进程内轻量缓存组件（见 [phase-1-concurrency-design.md](./phase-1-concurrency-design.md)）：
+  - **字节有界结果 LRU 缓存**：Key = `(corpus_version, tool_name, canonical_params)`，参数自动规范化，默认 32 MiB 上限防 OOM，错误与降级响应绝不入缓存；
+  - **Embedding 向量缓存**：`query_text -> vector`（LRU + 线程级 Singleflight，直接大幅削减外部 Embedding RPM 消耗）；
+  - **Singleflight（并发合并）**：同 Key 并发请求仅放行 1 次回源，其余 `await asyncio.shield(...)` 共享同一 Future，正确处理异常传播与单请求取消不连坐。
+- [x] `VectorIndex` 改为不可变快照原子替换（`_VectorSnapshot`）并修正 `_save()` 落盘顺序，消除并发重载撕裂读与空指针风险。
 
 ### 4.3 舱壁隔离（分泳道）与多租户限流
 
-- [ ] 将 [mcp_server.py](../src/mcp_server.py) 的单一 `CapacityLimiter(16)` 拆为三条独立泳道信号量：
-  - **快泳道**：行情工具、`expand_graph_detail`
-  - **标准泳道**：`ENTITY_OVERVIEW` / `ENTITY_TIMELINE` / `RELATIONSHIP_QUERY` / `COMPARATIVE_ANALYSIS` / `EVENT_ANALYSIS`
-  - **重泳道**（严格低配额，如总槽位 20%）：`TOPIC_RESEARCH`、高跳数查询
-- [ ] 升级 `MCPApiKeyMiddleware` 支持多租户 Key 映射（如 `MCP_API_KEYS` JSON/列表，向后兼容原 `MCP_API_KEY`），接入令牌桶限流，超限立即返回 `HTTP 429 + Retry-After` 保护宿主机。
+- [x] 将 [mcp_server.py](../src/mcp_server.py) 的单一无界 `CapacityLimiter(16)` 升级为四条带排队上限与超时的独立泳道信号量：
+  - **行情泳道（`market`）**：纯异步 IO，默认 32 并发 / 64 队列
+  - **快泳道（`fast`）**：`expand_graph_detail`，默认 8 并发 / 16 队列
+  - **标准泳道（`standard`）**：常规 `search_knowledge`，默认 8 并发 / 24 队列
+  - **重泳道（`heavy`）**：`TOPIC_RESEARCH` 或 `hops >= 3`，默认 3 并发 / 6 队列
+- [x] 升级 `MCPApiKeyMiddleware` 支持多租户 Key 映射（`MCP_API_KEYS` JSON，向后兼容原 `MCP_API_KEY`），接入令牌桶限流（`MCPRateLimitMiddleware`），超限立即返回 `HTTP 429 + Retry-After` 并记录指标。
 
 ### 4.4 阶段 1 验收门禁
 
@@ -121,4 +122,6 @@
 
 | 日期 | 阶段 | 仓库与提交 | 关键结果 / 实测对比 | 遗留项 |
 |---|---|---|---|---|
-| 2026-12-26 | 路线图立项 | `news` (`docs/architecture-roadmap`) | 完成 6 阶段架构演进路线图与阶段 0~1 可执行清单 | 启动阶段 0 实施 |
+| 2026-12-26 | 路线图立项 | `news` (#25, `2107267`) | 完成 6 阶段架构演进路线图与阶段 0~1 可执行清单 | — |
+| 2026-12-26 | 阶段 0 | `news` (#26, `53456de`) + `fin-trace` (#47, `91ceabf`) | 落盘 `kg-contract.json` 双端 CI 锁死；`metrics.db` 独立解耦 + `caller_id`/`cache_hit`/`degraded`/`stage_ms` 全链路打通；`news` 472 passed / `eval_guard` PASS，`fin-trace` 18 套件全绿 | — |
+| 2026-12-26 | 阶段 1 | `news` (PR 1A #27 + PR 1B `feat/phase-1b-mcp-resilience`) | `VectorIndex` 不可变快照 + 在线 429 秒熔断与单探针恢复 + Embedding LRU/Singleflight + `corpus_version` 字节有界 LRU + `AsyncSingleflight` + 四泳道背压 + 多 Key 令牌桶 429；10 条并发验收用例与本地 50 并发压测全部通过 | 推进阶段 2（确定性同步平面） |
