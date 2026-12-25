@@ -791,3 +791,76 @@ class KnowledgeProcessingLogRepository(_SQLiteRepository):
                 data,
             )
             connection.commit()
+
+
+# ---------------------------------------------------------------------------
+# Corpus version (epoch) helpers for read-path cache invalidation
+# ---------------------------------------------------------------------------
+
+
+def get_corpus_version(db_path: str = "data/news.db") -> int:
+    """Return the current monotonic ``corpus_version`` integer (0 if unset).
+
+    Read-only safe: never creates tables or takes a write lock on the online
+    read path if the DB or ``kb_meta`` table does not exist yet.
+    """
+    path = Path(db_path)
+    if not path.exists():
+        return 0
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA busy_timeout=5000")
+        row = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='kb_meta'"
+        ).fetchone()
+        if not row:
+            return 0
+        val_row = conn.execute(
+            "SELECT value FROM kb_meta WHERE key = 'corpus_version'"
+        ).fetchone()
+        return int(val_row[0]) if val_row and val_row[0] is not None else 0
+    except Exception:
+        return 0
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def bump_corpus_version(db_path: str = "data/news.db") -> int:
+    """Atomically increment ``corpus_version`` in ``kb_meta`` and return it."""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS kb_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            INSERT INTO kb_meta (key, value, updated_at)
+            VALUES ('corpus_version', '1', CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET
+                value = CAST(CAST(kb_meta.value AS INTEGER) + 1 AS TEXT),
+                updated_at = CURRENT_TIMESTAMP
+            """
+        )
+        row = conn.execute(
+            "SELECT value FROM kb_meta WHERE key = 'corpus_version'"
+        ).fetchone()
+        conn.commit()
+        return int(row[0]) if row else 1
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
