@@ -5,9 +5,11 @@ Knowledge retrieval entrypoint for ``run_pipeline``.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import time
 from typing import Any
 from uuid import uuid4
 
+from src.admin.observability import mark_degraded, record_stage_ms
 from src.entities import EntityRepository
 from src.graph import GraphRetrievalResult, KnowledgeGraphRetriever
 from src.paths import DEFAULT_DB_PATH
@@ -120,8 +122,12 @@ def expand_graph_detail(
 
     Called by the ``graph-expand`` CLI subcommand.
     """
+    t0 = time.perf_counter()
     retriever = _resolve_graph_retriever(db_path)
     result = retriever.expand_clusters(cluster_ids)
+    record_stage_ms("expand_ms", int((time.perf_counter() - t0) * 1000))
+    if result.errors:
+        mark_degraded(True)
     return result.to_graph_dict(enabled=True)
 
 
@@ -179,17 +185,21 @@ def run_pipeline(
         top_k=top_k,
     )
 
+    t_search = time.perf_counter()
     search_result = searcher.search(request)
+    record_stage_ms("search_ms", int((time.perf_counter() - t_search) * 1000))
     source: str = "knowledge_base"
 
     serialized: dict[str, Any] = search_result.to_dict()
 
     graph_enhancement: _GraphEnhancement | None = None
     if graph_enabled:
+        t_graph = time.perf_counter()
         graph_enhancement = _enhance_with_graph(
             structured_query=effective_query,
             db_path=db_path,
         )
+        record_stage_ms("graph_ms", int((time.perf_counter() - t_graph) * 1000))
 
     graph_ent = graph_enhancement.entities if graph_enhancement else []
     graph_clu = graph_enhancement.event_clusters if graph_enhancement else []
@@ -213,6 +223,9 @@ def run_pipeline(
 
     errors = list(graph_enhancement.errors) if graph_enhancement else []
     warnings: list[dict[str, str]] = list(search_result.warnings)
+
+    if errors or warnings:
+        mark_degraded(True)
 
     # Detect graph-dependent intents that degraded silently.
     if (

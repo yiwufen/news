@@ -131,6 +131,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
     from src.admin.mcp_middleware import MCPCallTrackingMiddleware
     from src.graph.connection import close_connection
     from src.mcp_server import MCPApiKeyMiddleware, create_server
+    from src.paths import derive_metrics_db_path
 
     # Mark this process as the serve process so retrieval paths use shared
     # read-only singletons (one FAISS index, one set of repos in memory).
@@ -143,12 +144,14 @@ def cmd_serve(args: argparse.Namespace) -> None:
     )
 
     starlette_app = server.streamable_http_app()
-    call_logger = MCPCallLogger(args.db)
+    metrics_db_path = derive_metrics_db_path(args.db)
+    call_logger = MCPCallLogger(metrics_db_path)
     starlette_app.add_middleware(MCPCallTrackingMiddleware, logger=call_logger)
     starlette_app.add_middleware(MCPApiKeyMiddleware)
 
-    # Ensure the shared Neo4j driver is closed on exit (replaces the removed
-    # __del__ shutdown path).
+    # Ensure the shared Neo4j driver is closed and queued call logs are flushed
+    # on graceful exit (replaces the removed __del__ shutdown path).
+    atexit.register(call_logger.stop)
     atexit.register(close_connection)
 
     transport: str = "streamable-http"

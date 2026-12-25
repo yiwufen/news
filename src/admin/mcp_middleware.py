@@ -6,6 +6,26 @@ import json
 import time
 
 from src.admin.mcp_logger import MCPCallLogger
+from src.admin.observability import (
+    init_request_observability,
+    reset_request_observability,
+)
+
+_MAX_CALLER_ID_LEN = 64
+
+
+def _extract_caller_id(scope: dict) -> str:
+    """Extract caller identifier from X-Caller-Id header (sanitized)."""
+    headers = scope.get("headers") or []
+    for raw_key, raw_val in headers:
+        if raw_key.lower() == b"x-caller-id":
+            try:
+                val = raw_val.decode("utf-8", errors="ignore").strip()
+            except Exception:
+                return "default"
+            if val:
+                return val[:_MAX_CALLER_ID_LEN]
+    return "default"
 
 
 class MCPCallTrackingMiddleware:
@@ -59,6 +79,8 @@ class MCPCallTrackingMiddleware:
         # Track this tool call
         start_ts = time.perf_counter()
         response_status: int = 200
+        caller_id = _extract_caller_id(scope)
+        obs_bucket, obs_token = init_request_observability()
 
         async def tracking_send(message):
             nonlocal response_status
@@ -70,6 +92,8 @@ class MCPCallTrackingMiddleware:
             await self.app(scope, replay_receive, tracking_send)
         except Exception:
             duration_ms = int((time.perf_counter() - start_ts) * 1000)
+            stage_ms = dict(obs_bucket["stage_ms"])
+            stage_ms["total_ms"] = duration_ms
             self.logger.log(
                 tool_name=call_meta["tool_name"],
                 intent=call_meta.get("intent"),
@@ -78,11 +102,17 @@ class MCPCallTrackingMiddleware:
                 duration_ms=duration_ms,
                 error_message="Internal server error",
                 client_info=None,
+                caller_id=caller_id,
+                cache_hit=bool(obs_bucket["cache_hit"]),
+                degraded=bool(obs_bucket["degraded"]),
+                stage_ms=stage_ms,
             )
             raise
         else:
             duration_ms = int((time.perf_counter() - start_ts) * 1000)
             is_success = 200 <= response_status < 300
+            stage_ms = dict(obs_bucket["stage_ms"])
+            stage_ms["total_ms"] = duration_ms
             self.logger.log(
                 tool_name=call_meta["tool_name"],
                 intent=call_meta.get("intent"),
@@ -91,7 +121,13 @@ class MCPCallTrackingMiddleware:
                 duration_ms=duration_ms,
                 error_message=None if is_success else f"HTTP {response_status}",
                 client_info=None,
+                caller_id=caller_id,
+                cache_hit=bool(obs_bucket["cache_hit"]),
+                degraded=bool(obs_bucket["degraded"]),
+                stage_ms=stage_ms,
             )
+        finally:
+            reset_request_observability(obs_token)
 
 
 def _extract_call_meta(body: bytes) -> dict | None:

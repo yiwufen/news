@@ -381,6 +381,9 @@ def create_server(
         if outcome.unresolved:
             result["unresolved"] = outcome.unresolved
         if outcome.degraded:
+            from src.admin.observability import mark_degraded
+
+            mark_degraded(True)
             result["degraded"] = True
             result["degraded_note"] = (
                 "部分或全部行情来自本地旧快照（见各条 as_of），上游行情源当前不可用"
@@ -463,8 +466,13 @@ def create_server(
                 "error": f"start_date {start_iso} is after end_date {end_iso}"
             }
 
-        return await get_service().get_history(
+        res = await get_service().get_history(
             symbol, start=start_iso, end=end_iso, limit=limit
         )
+        if isinstance(res, dict) and res.get("degraded"):
+            from src.admin.observability import mark_degraded
+
+            mark_degraded(True)
+        return res
 
     return mcp

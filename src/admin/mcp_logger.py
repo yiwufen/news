@@ -11,11 +11,14 @@
 
 from __future__ import annotations
 
+import json
 import queue
 import sqlite3
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
+
+from src.paths import DEFAULT_METRICS_DB_PATH
 
 # 批量消费：写线程一次最多 flush 的记录数。
 _FLUSH_BATCH = 64
@@ -24,7 +27,7 @@ _SHUTDOWN = object()
 
 
 class MCPCallLogger:
-    def __init__(self, db_path: str = "data/news.db"):
+    def __init__(self, db_path: str = DEFAULT_METRICS_DB_PATH):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
@@ -53,10 +56,30 @@ class MCPCallLogger:
                     duration_ms INTEGER,
                     error_message TEXT,
                     client_info TEXT,
+                    caller_id TEXT NOT NULL DEFAULT 'default',
+                    cache_hit INTEGER NOT NULL DEFAULT 0,
+                    degraded INTEGER NOT NULL DEFAULT 0,
+                    stage_ms TEXT,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )
                 """
             )
+            # Idempotent migration for pre-Phase-0 databases
+            existing_cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(mcp_call_log)").fetchall()
+            }
+            migrations = [
+                ("caller_id", "TEXT NOT NULL DEFAULT 'default'"),
+                ("cache_hit", "INTEGER NOT NULL DEFAULT 0"),
+                ("degraded", "INTEGER NOT NULL DEFAULT 0"),
+                ("stage_ms", "TEXT"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE mcp_call_log ADD COLUMN {col_name} {col_def}"
+                    )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_mcp_call_created_at
@@ -69,6 +92,12 @@ class MCPCallLogger:
                 ON mcp_call_log(tool_name, created_at)
                 """
             )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_mcp_call_caller
+                ON mcp_call_log(caller_id, created_at)
+                """
+            )
 
     def log(
         self,
@@ -79,12 +108,21 @@ class MCPCallLogger:
         duration_ms: int = 0,
         error_message: str | None = None,
         client_info: str | None = None,
+        caller_id: str = "default",
+        cache_hit: bool = False,
+        degraded: bool = False,
+        stage_ms: dict[str, int] | None = None,
     ) -> None:
         """Fire-and-forget write. Enqueues a record; never blocks the caller.
 
         Records are consumed by a single background writer thread, so there is
         exactly one writer (no per-call thread) and writes are serialized.
         """
+        stage_json = (
+            json.dumps(stage_ms, separators=(",", ":"))
+            if stage_ms
+            else None
+        )
         record = (
             tool_name,
             intent,
@@ -93,6 +131,10 @@ class MCPCallLogger:
             duration_ms,
             error_message,
             client_info,
+            caller_id or "default",
+            1 if cache_hit else 0,
+            1 if degraded else 0,
+            stage_json,
             datetime.now(UTC).isoformat(),
         )
         try:
@@ -133,8 +175,9 @@ class MCPCallLogger:
                     """
                     INSERT INTO mcp_call_log
                         (tool_name, intent, entity_count, success,
-                         duration_ms, error_message, client_info, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                         duration_ms, error_message, client_info,
+                         caller_id, cache_hit, degraded, stage_ms, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     batch,
                 )
