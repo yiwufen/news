@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import threading
 
 from src.entities import EntityRepository
@@ -43,6 +44,16 @@ def is_serve_mode() -> bool:
     return os.environ.get(_SERVE_MODE_ENV, "") == "1"
 
 
+def _cache_key(db_path: str) -> str:
+    """Normalize filesystem path keys so './data/news.db' and 'data/news.db' share one singleton."""
+    if not db_path or db_path == ":memory:":
+        return db_path
+    try:
+        return str(Path(db_path).resolve())
+    except OSError:
+        return db_path
+
+
 def get_searcher(db_path: str) -> KnowledgeSearcher:
     """Return the shared ``KnowledgeSearcher`` for serve mode.
 
@@ -50,29 +61,31 @@ def get_searcher(db_path: str) -> KnowledgeSearcher:
     instance internally owns the single VectorIndex + repos, so all to_thread
     workers share one FAISS index in memory.
     """
-    cached = _searcher_cache.get(db_path)
+    key = _cache_key(db_path)
+    cached = _searcher_cache.get(key)
     if cached is not None:
         return cached
     with _searcher_lock:
-        cached = _searcher_cache.get(db_path)
+        cached = _searcher_cache.get(key)
         if cached is not None:
             return cached
         searcher = KnowledgeSearcher(db_path)
-        _searcher_cache[db_path] = searcher
+        _searcher_cache[key] = searcher
         return searcher
 
 
 def get_entity_repository(db_path: str) -> EntityRepository:
     """Return the shared ``EntityRepository`` for serve mode."""
-    cached = _entity_repo_cache.get(db_path)
+    key = _cache_key(db_path)
+    cached = _entity_repo_cache.get(key)
     if cached is not None:
         return cached
     with _entity_repo_lock:
-        cached = _entity_repo_cache.get(db_path)
+        cached = _entity_repo_cache.get(key)
         if cached is not None:
             return cached
         repo = EntityRepository(db_path)
-        _entity_repo_cache[db_path] = repo
+        _entity_repo_cache[key] = repo
         return repo
 
 
@@ -98,8 +111,12 @@ def get_graph_retriever(db_path: str):  # type: ignore[no-untyped-def]
 
 
 def clear_serve_singletons() -> None:
-    """Drop cached singletons. Intended for tests only."""
+    """Drop cached singletons and close owned clients. Intended for tests only."""
     with _searcher_lock:
+        for searcher in _searcher_cache.values():
+            closer = getattr(searcher, "close", None)
+            if callable(closer):
+                closer()
         _searcher_cache.clear()
     with _entity_repo_lock:
         _entity_repo_cache.clear()
