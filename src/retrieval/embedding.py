@@ -8,10 +8,10 @@ Uses OpenAI-compatible API configured via environment variables:
 
 from __future__ import annotations
 
-import atexit
 import logging
 import os
 import time
+import weakref
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import httpx
@@ -34,19 +34,8 @@ MAX_RATE_LIMIT_WAITS = 10
 # Online fail-fast defaults (serve mode)
 ONLINE_CONNECT_TIMEOUT = 2.0
 ONLINE_READ_TIMEOUT = 5.0
-ONLINE_MAX_RETRIES = 2  # 1 initial + 1 fast retry on transient 5xx/network
+ONLINE_MAX_RETRIES = 2  # 1 initial + 1 fast retry on transient 5xx/connect error
 ONLINE_RETRY_DELAY = 0.2
-
-
-def _parse_retry_after(value: str | None) -> float | None:
-    if not value:
-        return None
-    stripped = value.strip()
-    try:
-        parsed = float(stripped)
-        return parsed if parsed > 0 else None
-    except ValueError:
-        return None
 
 
 @runtime_checkable
@@ -92,11 +81,12 @@ class OpenAICompatEmbedding:
         self._online = online
         self._owns_client = False
         self._client: httpx.Client | None = client
+        self._finalizer: weakref.finalize | None = None
         self._breaker: OnlineCircuitBreaker | None = circuit_breaker
 
         if online:
             if self._client is None:
-                self._client = httpx.Client(
+                pooled = httpx.Client(
                     limits=httpx.Limits(
                         max_connections=32,
                         max_keepalive_connections=16,
@@ -108,8 +98,9 @@ class OpenAICompatEmbedding:
                         pool=ONLINE_CONNECT_TIMEOUT,
                     ),
                 )
+                self._client = pooled
                 self._owns_client = True
-                atexit.register(self.close)
+                self._finalizer = weakref.finalize(self, pooled.close)
             if self._breaker is None:
                 from src.retrieval.resilience import OnlineCircuitBreaker
 
@@ -121,11 +112,15 @@ class OpenAICompatEmbedding:
 
     def close(self) -> None:
         """Close the owned pooled httpx client, if any."""
-        if self._owns_client and self._client is not None:
+        if self._finalizer is not None:
+            self._finalizer()
+            self._finalizer = None
+        elif self._owns_client and self._client is not None:
             try:
                 self._client.close()
             except Exception:
                 pass
+        if self._owns_client:
             self._client = None
 
     def embed(
@@ -145,17 +140,20 @@ class OpenAICompatEmbedding:
 
     def _embed_online(self, texts: list[str]) -> list[list[float]]:
         """Fail-fast online embedding with pooled keep-alive + circuit breaker."""
-        assert self._client is not None
-        assert self._breaker is not None
+        from src.retrieval.resilience import parse_retry_after
+
+        client = self._client
+        breaker = self._breaker
+        if client is None or breaker is None:
+            raise RuntimeError("Online embedding client is closed")
 
         vectors: list[list[float]] = []
         for start in range(0, len(texts), MAX_BATCH):
             chunk = texts[start : start + MAX_BATCH]
-            with self._breaker.guard():
-                last_exc: Exception | None = None
+            with breaker.guard() as guard:
                 for attempt in range(ONLINE_MAX_RETRIES):
                     try:
-                        resp = self._client.post(
+                        resp = client.post(
                             f"{self._base_url}/embeddings",
                             headers={"Authorization": f"Bearer {self._api_key}"},
                             json={"model": self._model, "input": chunk},
@@ -166,46 +164,63 @@ class OpenAICompatEmbedding:
                             d["embedding"]
                             for d in sorted(data, key=lambda d: d["index"])
                         ]
+                        if len(chunk_vecs) != len(chunk):
+                            guard.record_failure()
+                            raise RuntimeError(
+                                f"Online embedding returned {len(chunk_vecs)} vectors "
+                                f"for {len(chunk)} inputs"
+                            )
                         if self._dim is None and chunk_vecs:
                             self._dim = len(chunk_vecs[0])
                         vectors.extend(chunk_vecs)
-                        last_exc = None
                         break
                     except httpx.HTTPStatusError as exc:
-                        last_exc = exc
                         status = exc.response.status_code
                         if status == 429:
-                            retry_after = _parse_retry_after(
+                            retry_after = parse_retry_after(
                                 exc.response.headers.get("Retry-After")
                             )
-                            self._breaker.record_rate_limit(retry_after)
+                            guard.record_rate_limit(retry_after)
                             raise RuntimeError(
                                 "Online embedding rate-limited (429); circuit opened"
                             ) from exc
+                        if status in (401, 403, 408):
+                            guard.record_failure()
+                            raise RuntimeError(
+                                f"Online embedding upstream auth/timeout error ({status})"
+                            ) from exc
                         if 400 <= status < 500:
-                            self._breaker.record_failure()
+                            # Caller-specific 4xx (400/404/422): fail fast without tripping global breaker.
+                            guard.record_client_error()
                             raise RuntimeError(
                                 f"Online embedding client error ({status})"
                             ) from exc
                         if attempt + 1 < ONLINE_MAX_RETRIES:
                             time.sleep(ONLINE_RETRY_DELAY)
                             continue
-                        self._breaker.record_failure()
+                        guard.record_failure()
                         raise RuntimeError(
                             f"Online embedding failed after {ONLINE_MAX_RETRIES} attempts"
                         ) from exc
-                    except (httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
-                        last_exc = exc
+                    except httpx.TimeoutException as exc:
+                        # Do not double-wait on slow/blackhole reads.
+                        guard.record_failure()
+                        raise RuntimeError(
+                            f"Online embedding timed out: {exc}"
+                        ) from exc
+                    except (KeyError, ValueError, TypeError) as exc:
+                        guard.record_failure()
+                        raise RuntimeError(
+                            f"Online embedding malformed response: {exc}"
+                        ) from exc
+                    except httpx.HTTPError as exc:
                         if attempt + 1 < ONLINE_MAX_RETRIES:
                             time.sleep(ONLINE_RETRY_DELAY)
                             continue
-                        self._breaker.record_failure()
+                        guard.record_failure()
                         raise RuntimeError(
                             f"Online embedding failed after {ONLINE_MAX_RETRIES} attempts"
                         ) from exc
-                if last_exc is not None:  # pragma: no cover
-                    self._breaker.record_failure()
-                    raise RuntimeError("Online embedding failed") from last_exc
         return vectors
 
     def _embed_chunk(

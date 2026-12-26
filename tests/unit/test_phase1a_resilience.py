@@ -1,19 +1,22 @@
 """Deterministic concurrency tests for Phase 1A retrieval resilience.
 
-Covers Acceptance Cases 1-4 from docs/phase-1-concurrency-design.md:
-1. VectorIndex concurrent reload under 16 reader threads + background saves:
-   zero NoneType crashes and zero torn index/id_map reads.
-2. Online 429 instant circuit trip (< 1s, zero 60s sleep) for both Embedding
-   and Reranker; subsequent 20 concurrent calls hit 0 upstream requests.
-3. Half-Open single-probe anti-thundering-herd: when cooldown expires and 20
-   threads arrive together, exactly 1 probe hits upstream while 19 fast-fail.
-4. CachedEmbeddingProvider thread-level singleflight (20 threads -> 1 upstream
-   call), no caching of errors, and copy isolation.
+Covers Acceptance Cases 1-4 from docs/phase-1-concurrency-design.md plus
+adversarial review regressions (P0-1 through P0-3, P1-1 through P1-5):
+1. VectorIndex concurrent reload under 16 reader threads + versioned manifest
+   atomic swap + safe rebuild + mid-batch embedding failure isolation.
+2. Online 429 instant circuit trip (< 1s, zero 60s sleep), generation-tracked
+   immunity against stale in-flight 200 wiping out a newer 429 trip, 400/422
+   non-tripping client errors, and unhandled CLOSED exceptions tripping breaker.
+3. Half-Open single-probe anti-thundering-herd + failed probe reopening.
+4. CachedEmbeddingProvider compact array('f') storage, 20-thread singleflight,
+   multi-text dedup + length check, no error caching, and fresh exception copies.
+5. KnowledgeSearcher text-route explicit DENSE_RETRIEVAL_DEGRADED warning on
+   OnlineCircuitOpenError (preventing Phase 1B cache poisoning).
+6. ContinuousPipeline custom db_path vector index directory propagation.
 """
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 from datetime import UTC, datetime
@@ -23,7 +26,9 @@ import httpx
 import pytest
 
 from src.knowledge_base import EntityRef, EvidenceSpan, KnowledgeUnit, SourceRef, TimeRef
+from src.pipeline.continuous import ContinuousPipeline
 from src.retrieval.embedding import OpenAICompatEmbedding
+from src.retrieval.knowledge_search import KnowledgeSearcher, KnowledgeSearchRequest
 from src.retrieval.reranker import SiliconFlowReranker
 from src.retrieval.resilience import (
     CachedEmbeddingProvider,
@@ -31,6 +36,7 @@ from src.retrieval.resilience import (
     OnlineCircuitOpenError,
 )
 from src.retrieval.vector_index import VectorIndex
+from src.schemas.query import IntentType, make_query
 
 
 class _FakeClock:
@@ -56,6 +62,7 @@ class _DeterministicProvider:
     def __init__(self, delay: float = 0.0) -> None:
         self.delay = delay
         self.calls = 0
+        self.last_batch_len = 0
         self._lock = threading.Lock()
 
     def embed(self, texts: list[str]) -> list[list[float]]:
@@ -63,6 +70,7 @@ class _DeterministicProvider:
             time.sleep(self.delay)
         with self._lock:
             self.calls += 1
+            self.last_batch_len = len(texts)
         out: list[list[float]] = []
         for t in texts:
             h = abs(hash(t)) % 4
@@ -90,7 +98,7 @@ def _make_unit(ku_id: str, summary: str) -> KnowledgeUnit:
 
 
 # ---------------------------------------------------------------------------
-# Case 1: VectorIndex concurrent reload (16 readers + background writer)
+# Case 1 + P0-3: VectorIndex atomic manifest reload, safe rebuild, batch isolation
 # ---------------------------------------------------------------------------
 
 
@@ -103,6 +111,7 @@ def test_vector_index_concurrent_reload_no_torn_reads_or_crashes(
     writer = VectorIndex(db_path, provider)
     base_units = [_make_unit(f"ku_{i}", f"event {i}") for i in range(10)]
     writer.index_units(base_units)
+    assert (tmp_path / "vector_db" / "manifest.json").exists()
 
     reader = VectorIndex(db_path, provider)
     assert reader.indexed_count() == 10
@@ -134,10 +143,6 @@ def test_vector_index_concurrent_reload_no_torn_reads_or_crashes(
                 for j in range(5)
             ]
             writer.index_units(extra)
-            # Nudge mtime to guarantee reload detection on coarse Windows clocks
-            idx_path = tmp_path / "vector_db" / "faiss.index"
-            st = idx_path.stat()
-            os.utime(idx_path, (st.st_atime + batch_idx + 2, st.st_mtime + batch_idx + 2))
             time.sleep(0.02)
     finally:
         stop.set()
@@ -148,8 +153,52 @@ def test_vector_index_concurrent_reload_no_torn_reads_or_crashes(
     assert reader.indexed_count() == 25
 
 
+def test_vector_index_rebuild_and_mid_batch_failure_preserve_live_snapshot(
+    tmp_path: Path,
+) -> None:
+    db_path = str(tmp_path / "news.db")
+    good_provider = _DeterministicProvider()
+    idx = VectorIndex(db_path, good_provider)
+    base = [_make_unit(f"ku_{i}", f"event {i}") for i in range(4)]
+    idx.index_units(base)
+    assert idx.indexed_count() == 4
+
+    # Mid-batch failure in index_units must not pollute live snapshot
+    class _FailOnSecondBatch:
+        model_name = "fail2"
+        dim = 4
+
+        def __init__(self) -> None:
+            self.n = 0
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            self.n += 1
+            if self.n >= 2:
+                raise RuntimeError("batch 2 boom")
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+    idx._provider = _FailOnSecondBatch()
+    extra = [_make_unit(f"ku_new_{i}", f"new {i}") for i in range(4)]
+    with pytest.raises(RuntimeError, match="batch 2 boom"):
+        idx.index_units(extra, batch_size=2)
+    assert idx.indexed_count() == 4
+    assert len(idx._id_map) == 4
+
+    # Failed rebuild must keep live on-disk manifest and reader intact
+    reader = VectorIndex(db_path, good_provider)
+    assert reader.indexed_count() == 4
+    with pytest.raises(RuntimeError, match="batch 2 boom"):
+        idx.rebuild(base + extra, batch_size=2)
+    assert reader.indexed_count() == 4
+
+    # Successful atomic rebuild swaps to new generation cleanly
+    idx._provider = good_provider
+    assert idx.rebuild(base + extra, batch_size=4) == 8
+    assert reader.indexed_count() == 8
+
+
 # ---------------------------------------------------------------------------
-# Case 2: Online 429 instant circuit trip (< 1s, zero 60s sleep)
+# Case 2 + P0-2 + P1-1: Online 429 trip, generation immunity, 400 non-tripping
 # ---------------------------------------------------------------------------
 
 
@@ -181,7 +230,6 @@ def test_online_embedding_429_trips_circuit_immediately_without_sleep(
     assert calls["n"] == 1
     assert breaker.state == "open"
 
-    # Next 20 concurrent calls must fail fast without hitting upstream at all.
     results: list[str] = []
 
     def worker() -> None:
@@ -198,6 +246,72 @@ def test_online_embedding_429_trips_circuit_immediately_without_sleep(
 
     assert len(results) == 20
     assert calls["n"] == 1
+    client.close()
+
+
+def test_stale_inflight_200_cannot_wipe_out_newer_429_trip() -> None:
+    """P0-2: Two concurrent calls enter CLOSED; #1 hits 429, then #2 finishes 200 -> MUST stay OPEN."""
+    clock = _FakeClock()
+    breaker = OnlineCircuitBreaker(name="gen-test", cooldown_seconds=30.0, clock=clock)
+
+    t2_entered = threading.Event()
+    t1_tripped = threading.Event()
+    errors: list[BaseException] = []
+
+    def slow_success_worker() -> None:
+        try:
+            with breaker.guard():
+                t2_entered.set()
+                assert t1_tripped.wait(timeout=2.0)
+                # Returns normally (200) AFTER breaker was opened by thread 1
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t2 = threading.Thread(target=slow_success_worker)
+    t2.start()
+    assert t2_entered.wait(timeout=2.0)
+
+    # Thread 1 trips circuit on 429
+    with pytest.raises(RuntimeError):
+        with breaker.guard() as g:
+            g.record_rate_limit(20.0)
+            raise RuntimeError("429")
+    assert breaker.state == "open"
+    t1_tripped.set()
+    t2.join(timeout=2.0)
+
+    assert not errors
+    # Breaker MUST STILL BE OPEN — stale 200 must NOT reset it!
+    assert breaker.state == "open"
+    with pytest.raises(OnlineCircuitOpenError):
+        with breaker.guard():
+            pass
+
+
+def test_unhandled_closed_exceptions_trip_breaker_and_400_does_not(monkeypatch) -> None:
+    clock = _FakeClock()
+    breaker = OnlineCircuitBreaker(name="closed-exc", failure_threshold=2, clock=clock)
+
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            with breaker.guard():
+                raise ValueError("unexpected parse error")
+    assert breaker.state == "open"
+
+    # HTTP 400 client error must fail fast WITHOUT opening the global breaker
+    monkeypatch.setenv("OPENAI_EMBEDDING_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("OPENAI_EMBEDDING_API_KEY", "sk-test")
+    monkeypatch.setenv("OPENAI_EMBEDDING_MODEL", "BAAI/bge-m3")
+
+    breaker2 = OnlineCircuitBreaker(name="emb-400", failure_threshold=2, clock=clock)
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(400, text="bad input"))
+    )
+    emb = OpenAICompatEmbedding(online=True, client=client, circuit_breaker=breaker2)
+    for _ in range(5):
+        with pytest.raises(RuntimeError, match="client error \\(400\\)"):
+            emb.embed(["bad"])
+    assert breaker2.state == "closed"
     client.close()
 
 
@@ -227,7 +341,7 @@ def test_online_reranker_429_trips_circuit_immediately(monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Case 3: Half-Open single-probe anti-thundering-herd
+# Case 3: Half-Open single-probe anti-thundering-herd + failed probe reopen
 # ---------------------------------------------------------------------------
 
 
@@ -242,7 +356,6 @@ def test_circuit_breaker_half_open_allows_only_single_probe() -> None:
     breaker.record_failure()
     assert breaker.state == "open"
 
-    # Advance past cooldown -> HALF_OPEN
     clock.advance(11.0)
     assert breaker.state == "half_open"
 
@@ -270,7 +383,6 @@ def test_circuit_breaker_half_open_allows_only_single_probe() -> None:
         t.start()
 
     assert probe_started.wait(timeout=2.0)
-    # Give other 19 threads time to hit guard() while probe is in flight
     time.sleep(0.05)
     release_probe.set()
 
@@ -281,13 +393,21 @@ def test_circuit_breaker_half_open_allows_only_single_probe() -> None:
     assert rejected_count["n"] == 19
     assert breaker.state == "closed"
 
+    # Failed probe must reopen breaker
+    breaker.record_failure()
+    clock.advance(11.0)
+    with pytest.raises(RuntimeError):
+        with breaker.guard():
+            raise RuntimeError("probe boom")
+    assert breaker.state == "open"
+
 
 # ---------------------------------------------------------------------------
-# Case 4: CachedEmbeddingProvider singleflight + no error caching + isolation
+# Case 4 + P1-2: CachedEmbeddingProvider singleflight, dedup, compact storage
 # ---------------------------------------------------------------------------
 
 
-def test_cached_embedding_singleflight_and_error_recovery() -> None:
+def test_cached_embedding_singleflight_dedup_and_error_recovery() -> None:
     barrier = threading.Barrier(20)
     provider = _DeterministicProvider(delay=0.05)
     cached = CachedEmbeddingProvider(provider, maxsize=64)
@@ -308,14 +428,19 @@ def test_cached_embedding_singleflight_and_error_recovery() -> None:
         t.join(timeout=5.0)
 
     assert len(outputs) == 20
-    assert provider.calls == 1, f"Expected 1 upstream call via singleflight, got {provider.calls}"
-    # Mutating caller's copy must not corrupt cached vector
+    assert provider.calls == 1
     outputs[0][0] = 999.0
     fresh = cached.embed(["宁德时代"])[0]
     assert fresh[0] != 999.0
     assert provider.calls == 1
 
-    # Failures must never be cached
+    # Multi-text batch deduplicates repeated misses
+    batch_res = cached.embed(["宁德时代", "比亚迪", "比亚迪", "特斯拉"])
+    assert len(batch_res) == 4
+    assert batch_res[1] == batch_res[2]
+    assert provider.last_batch_len == 2  # only "比亚迪" and "特斯拉" sent upstream
+
+    # Failures must never be cached and concurrent followers get independent exception objects
     class _FlakyProvider:
         model_name = "flaky"
         dim = 2
@@ -326,12 +451,75 @@ def test_cached_embedding_singleflight_and_error_recovery() -> None:
         def embed(self, texts: list[str]) -> list[list[float]]:
             self.calls += 1
             if self.calls == 1:
-                raise RuntimeError("transient boom")
+                time.sleep(0.03)
+                raise OnlineCircuitOpenError("circuit open")
             return [[1.0, 0.0] for _ in texts]
 
     flaky = _FlakyProvider()
     cached_flaky = CachedEmbeddingProvider(flaky, maxsize=16)
-    with pytest.raises(RuntimeError, match="transient boom"):
-        cached_flaky.embed(["比亚迪"])
+    caught: list[BaseException] = []
+    b2 = threading.Barrier(4)
+
+    def err_worker() -> None:
+        b2.wait()
+        try:
+            cached_flaky.embed(["比亚迪"])
+        except OnlineCircuitOpenError as exc:
+            with lock:
+                caught.append(exc)
+
+    err_threads = [threading.Thread(target=err_worker) for _ in range(4)]
+    for t in err_threads:
+        t.start()
+    for t in err_threads:
+        t.join(timeout=5.0)
+
+    assert len(caught) == 4
+    assert len({id(e) for e in caught}) == 4  # distinct exception instances per thread
     assert cached_flaky.embed(["比亚迪"]) == [[1.0, 0.0]]
     assert flaky.calls == 2
+
+
+# ---------------------------------------------------------------------------
+# P0-1: Text-route _dense_search surfaces DENSE_RETRIEVAL_DEGRADED warning
+# ---------------------------------------------------------------------------
+
+
+def test_text_route_dense_circuit_open_emits_degraded_warning(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("KNOWLEDGE_RERANK_DISABLED", "1")
+    monkeypatch.delenv("OPENAI_EMBEDDING_API_KEY", raising=False)
+    db_path = str(tmp_path / "news.db")
+    searcher = KnowledgeSearcher(db_path, online=True)
+
+    class _OpenVectorIndex:
+        def search(self, query_text: str, *, top_k: int = 20):
+            raise OnlineCircuitOpenError("embedding circuit open")
+
+    searcher._vector_index = _OpenVectorIndex()  # type: ignore[assignment]
+    q = make_query(entities=["未知主题"], intent=IntentType.TOPIC_RESEARCH)
+    res = searcher.search(KnowledgeSearchRequest(structured_query=q, top_k=10))
+
+    assert any(w.get("code") == "DENSE_RETRIEVAL_DEGRADED" for w in res.warnings)
+    assert res.applied_filters.get("dense_retrieval") == "degraded"
+    searcher.close()
+
+
+# ---------------------------------------------------------------------------
+# ContinuousPipeline custom db_path vector index propagation
+# ---------------------------------------------------------------------------
+
+
+def test_continuous_pipeline_uses_custom_db_path_for_vector_index(
+    tmp_path: Path,
+) -> None:
+    custom_db = str(tmp_path / "custom" / "news.db")
+    pipeline = ContinuousPipeline(
+        db_path=custom_db,
+        graph_enabled=False,
+        embedding_provider=_DeterministicProvider(),
+        description_generator=False,
+    )
+    assert pipeline._vector_index is not None
+    assert pipeline._vector_index._vec_dir == tmp_path / "custom" / "vector_db"

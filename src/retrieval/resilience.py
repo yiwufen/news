@@ -1,17 +1,21 @@
 """Thread-safe online resilience primitives for retrieval inference clients.
 
 Provides:
-- ``OnlineCircuitBreaker``: CLOSED / OPEN / HALF_OPEN breaker with single-probe
-  half-open recovery (no thundering herd) and immediate 429 trip support.
-- ``CachedEmbeddingProvider``: thread-safe LRU vector cache + per-key
-  threading singleflight wrapper around any ``EmbeddingProvider``.
+- ``parse_retry_after``: safe finite Retry-After parser shared by inference clients.
+- ``OnlineCircuitBreaker``: generation-tracked CLOSED / OPEN / HALF_OPEN breaker
+  with single-probe half-open recovery (no thundering herd), immunity to stale
+  in-flight 200s wiping out a newer 429 trip, and immediate 429 trip support.
+- ``CachedEmbeddingProvider``: compact ``array('f')`` thread-safe LRU vector cache
+  + per-key threading singleflight wrapper around any ``EmbeddingProvider``.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
+from array import array
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -22,21 +26,84 @@ from src.retrieval.embedding import EmbeddingProvider
 logger = logging.getLogger(__name__)
 
 
+def parse_retry_after(value: str | None) -> float | None:
+    """Parse positive finite numeric Retry-After seconds, or return None."""
+    if not value:
+        return None
+    try:
+        parsed = float(value.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
+
+
 class OnlineCircuitOpenError(RuntimeError):
     """Raised when an online inference circuit breaker is open."""
 
 
+class _CircuitGuardContext:
+    """Per-call handle yielded by ``OnlineCircuitBreaker.guard()``.
+
+    Binds the caller's ``generation`` and ``is_probe`` ownership so stale
+    in-flight responses cannot clear a newer circuit trip or steal another
+    generation's HALF_OPEN probe slot.
+    """
+
+    def __init__(
+        self,
+        breaker: OnlineCircuitBreaker,
+        generation: int,
+        is_probe: bool,
+    ) -> None:
+        self._breaker = breaker
+        self._generation = generation
+        self._is_probe = is_probe
+        self.handled = False
+
+    def record_rate_limit(self, retry_after_seconds: float | None = None) -> None:
+        self.handled = True
+        self._breaker._record_rate_limit(
+            retry_after_seconds,
+            generation=self._generation,
+            is_probe=self._is_probe,
+        )
+
+    def record_failure(self) -> None:
+        self.handled = True
+        self._breaker._record_failure(
+            generation=self._generation,
+            is_probe=self._is_probe,
+        )
+
+    def record_client_error(self) -> None:
+        """Mark a non-tripping 4xx client error (e.g. 400/422) as handled.
+
+        Releases the HALF_OPEN probe slot (without tripping OPEN) if this call
+        happened to be the probe, and avoids incrementing failure counts.
+        """
+        self.handled = True
+        self._breaker._release_probe_without_trip(
+            generation=self._generation,
+            is_probe=self._is_probe,
+        )
+
+
 class OnlineCircuitBreaker:
-    """Thread-safe circuit breaker with single-probe HALF_OPEN recovery.
+    """Thread-safe generation-tracked circuit breaker with single-probe HALF_OPEN.
 
     State transitions:
     - CLOSED -> OPEN: after ``failure_threshold`` consecutive failures, OR
-      immediately on ``record_rate_limit()`` (HTTP 429).
+      immediately on ``record_rate_limit()`` (HTTP 429). Each transition to
+      OPEN increments ``_generation``.
     - OPEN -> HALF_OPEN: once ``monotonic() >= open_until``, exactly ONE caller
       acquires the probe slot (``_probe_in_flight = True``); all concurrent
       callers continue failing fast until the probe completes.
-    - HALF_OPEN -> CLOSED: probe succeeds.
-    - HALF_OPEN -> OPEN: probe fails or raises.
+    - HALF_OPEN -> CLOSED: probe succeeds (matching ``_generation``).
+    - HALF_OPEN -> OPEN: probe fails or raises (increments ``_generation``).
+    - Stale in-flight completions (``gen != _generation``) are ignored on
+      success so an old 200 never wipes out a newer 429 trip.
     """
 
     def __init__(
@@ -59,65 +126,100 @@ class OnlineCircuitBreaker:
         self._clock = clock
 
         self._lock = threading.Lock()
+        self._generation = 0
         self._consecutive_failures = 0
-        self._open_until = 0.0
+        self._open_until: float | None = None
         self._probe_in_flight = False
 
     @property
     def state(self) -> str:
         with self._lock:
+            if self._open_until is None:
+                return "closed"
             now = self._clock()
             if now < self._open_until:
                 return "open"
-            if self._probe_in_flight:
-                return "half_open"
-            if self._open_until > 0.0 and now >= self._open_until:
-                return "half_open"
-            return "closed"
+            return "half_open"
+
+    def _acquire_token(self) -> tuple[bool, int, bool]:
+        """Return ``(allowed, generation, is_probe)``."""
+        with self._lock:
+            if self._open_until is not None:
+                now = self._clock()
+                if now < self._open_until:
+                    return False, self._generation, False
+                if self._probe_in_flight:
+                    return False, self._generation, False
+                self._probe_in_flight = True
+                return True, self._generation, True
+            return True, self._generation, False
 
     def acquire(self) -> bool:
-        """Try to enter the breaker.
+        """Simple boolean acquire (for callers not using ``guard()``)."""
+        allowed, _, _ = self._acquire_token()
+        return allowed
 
-        Returns True if the caller may proceed (either CLOSED or the sole
-        HALF_OPEN probe); returns False if the breaker is OPEN or a probe is
-        already in flight.
-        """
+    def _record_success(self, *, generation: int, is_probe: bool) -> None:
         with self._lock:
-            now = self._clock()
-            if self._open_until > 0.0:
-                if now < self._open_until:
-                    return False
-                # Cooldown expired: allow exactly ONE probe through.
-                if self._probe_in_flight:
-                    return False
-                self._probe_in_flight = True
-                return True
-            return True
+            if generation != self._generation:
+                # Stale in-flight request from before a newer trip — ignore.
+                return
+            if is_probe:
+                self._probe_in_flight = False
+                self._open_until = None
+                self._consecutive_failures = 0
+                return
+            # CLOSED state normal success
+            if self._open_until is None:
+                self._consecutive_failures = 0
 
     def record_success(self) -> None:
-        """Reset breaker to CLOSED and release any probe slot."""
+        """Reset breaker to CLOSED (direct API for simple callers/tests)."""
         with self._lock:
             self._consecutive_failures = 0
-            self._open_until = 0.0
+            self._open_until = None
             self._probe_in_flight = False
 
-    def record_failure(self, *, is_probe: bool = False) -> None:
-        """Record a non-429 failure; open immediately if this was a probe."""
+    def _record_failure(self, *, generation: int, is_probe: bool) -> None:
         with self._lock:
-            was_probe = self._probe_in_flight or is_probe
-            self._probe_in_flight = False
-            self._consecutive_failures += 1
-            if was_probe or self._consecutive_failures >= self._failure_threshold:
+            if generation != self._generation:
+                return
+            if is_probe:
+                self._probe_in_flight = False
+                self._generation += 1
                 self._open_until = self._clock() + self._cooldown_seconds
                 self._consecutive_failures = 0
+                logger.warning(
+                    "Online circuit '%s' half-open probe failed; reopened for %.1fs",
+                    self._name,
+                    self._cooldown_seconds,
+                )
+                return
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self._failure_threshold:
+                self._generation += 1
+                self._open_until = self._clock() + self._cooldown_seconds
+                self._consecutive_failures = 0
+                self._probe_in_flight = False
                 logger.warning(
                     "Online circuit '%s' opened for %.1fs",
                     self._name,
                     self._cooldown_seconds,
                 )
 
-    def record_rate_limit(self, retry_after_seconds: float | None = None) -> None:
-        """Immediately open the breaker on HTTP 429 (zero sleep)."""
+    def record_failure(self, *, is_probe: bool = False) -> None:
+        """Record a non-429 failure (direct API for simple callers/tests)."""
+        with self._lock:
+            gen = self._generation
+        self._record_failure(generation=gen, is_probe=is_probe)
+
+    def _record_rate_limit(
+        self,
+        retry_after_seconds: float | None,
+        *,
+        generation: int,
+        is_probe: bool,
+    ) -> None:
         cooldown = (
             retry_after_seconds
             if retry_after_seconds is not None
@@ -125,41 +227,55 @@ class OnlineCircuitBreaker:
         )
         cooldown = max(self._rl_min, min(self._rl_max, float(cooldown)))
         with self._lock:
+            now = self._clock()
+            new_until = now + cooldown
+            if generation != self._generation and self._open_until is not None:
+                # Never shorten an already-longer newer cooldown window.
+                if new_until <= self._open_until:
+                    return
+            self._generation += 1
             self._probe_in_flight = False
             self._consecutive_failures = 0
-            self._open_until = self._clock() + cooldown
+            self._open_until = new_until
             logger.warning(
                 "Online circuit '%s' opened immediately on 429 for %.1fs",
                 self._name,
                 cooldown,
             )
 
-    def release_probe_on_abort(self) -> None:
-        """Release probe flag if caller aborted without recording outcome."""
+    def record_rate_limit(self, retry_after_seconds: float | None = None) -> None:
+        """Immediately open the breaker on HTTP 429 (zero sleep)."""
         with self._lock:
-            if self._probe_in_flight:
+            gen = self._generation
+        self._record_rate_limit(
+            retry_after_seconds, generation=gen, is_probe=False
+        )
+
+    def _release_probe_without_trip(self, *, generation: int, is_probe: bool) -> None:
+        with self._lock:
+            if is_probe and generation == self._generation:
                 self._probe_in_flight = False
-                self._open_until = self._clock() + self._cooldown_seconds
 
     @contextmanager
-    def guard(self) -> Iterator[None]:
-        """Context manager enforcing fail-fast and guaranteeing probe release."""
-        if not self.acquire():
+    def guard(self) -> Iterator[_CircuitGuardContext]:
+        """Context manager enforcing fail-fast, generation safety, and probe release."""
+        allowed, gen, is_probe = self._acquire_token()
+        if not allowed:
             raise OnlineCircuitOpenError(
                 f"Online circuit '{self._name}' is open; fast-failing to degraded path"
             )
-        recorded = False
+        ctx = _CircuitGuardContext(self, gen, is_probe)
         try:
-            yield
-            self.record_success()
-            recorded = True
+            yield ctx
+            if not ctx.handled:
+                self._record_success(generation=gen, is_probe=is_probe)
+        except Exception:
+            if not ctx.handled:
+                self._record_failure(generation=gen, is_probe=is_probe)
+            raise
         except BaseException:
-            # Caller may have already invoked record_rate_limit / record_failure.
-            if not recorded:
-                with self._lock:
-                    if self._probe_in_flight:
-                        self._probe_in_flight = False
-                        self._open_until = self._clock() + self._cooldown_seconds
+            if not ctx.handled and is_probe:
+                self._record_failure(generation=gen, is_probe=True)
             raise
 
 
@@ -168,17 +284,35 @@ class _EmbeddingFlight:
     """In-flight singleflight slot for one embedding text."""
 
     event: threading.Event
-    vector: tuple[float, ...] | None = None
-    error: BaseException | None = None
+    vector: array | None = None
+    error_type: type[BaseException] | None = None
+    error_message: str | None = None
+
+
+def _reconstruct_error(
+    error_type: type[BaseException] | None,
+    error_message: str | None,
+) -> BaseException:
+    """Instantiate a fresh exception so threads never share a mutable traceback."""
+    msg = error_message or "Embedding singleflight failed"
+    if error_type is OnlineCircuitOpenError:
+        return OnlineCircuitOpenError(msg)
+    if error_type is not None and issubclass(error_type, Exception):
+        try:
+            return error_type(msg)
+        except Exception:
+            pass
+    return RuntimeError(msg)
 
 
 class CachedEmbeddingProvider:
-    """Thread-safe LRU vector cache + per-key singleflight around an EmbeddingProvider.
+    """Compact ``array('f')`` thread-safe LRU vector cache + per-key singleflight.
 
+    - Stores vectors as ``array('f')`` (~4KB/1024-dim vs ~33KB for Python float
+      tuples), keeping 4096 entries within ~16MB on 4GB hosts.
     - Only successful vectors are cached; errors are never cached.
-    - Concurrent threads embedding the same text coalesce into a single upstream
-      ``embed([text])`` call.
-    - Returns fresh ``list[float]`` copies so callers cannot mutate cached state.
+    - Concurrent threads embedding the same text coalesce into one upstream call.
+    - Multi-text batches deduplicate misses and validate returned vector count.
     """
 
     def __init__(
@@ -190,7 +324,7 @@ class CachedEmbeddingProvider:
         self._provider = provider
         self._maxsize = max(1, maxsize)
         self._lock = threading.Lock()
-        self._cache: OrderedDict[tuple[str, str], tuple[float, ...]] = OrderedDict()
+        self._cache: OrderedDict[tuple[str, str], array] = OrderedDict()
         self._inflight: dict[tuple[str, str], _EmbeddingFlight] = {}
         self._hits = 0
         self._misses = 0
@@ -217,8 +351,14 @@ class CachedEmbeddingProvider:
         with self._lock:
             self._cache.clear()
 
+    def close(self) -> None:
+        """Close the wrapped provider if it exposes ``close()``."""
+        closer = getattr(self._provider, "close", None)
+        if callable(closer):
+            closer()
+
     def _put_cached_locked(
-        self, key: tuple[str, str], vec: tuple[float, ...]
+        self, key: tuple[str, str], vec: array
     ) -> None:
         self._cache[key] = vec
         self._cache.move_to_end(key)
@@ -231,11 +371,10 @@ class CachedEmbeddingProvider:
         if len(texts) == 1:
             return [self._embed_single(texts[0])]
 
-        # Multi-text calls: serve hits from cache, fetch remaining unique misses in one batch.
         model = self._provider.model_name
         results: list[list[float] | None] = [None] * len(texts)
-        missing_indices: list[int] = []
-        missing_texts: list[str] = []
+        missing_by_text: dict[str, list[int]] = {}
+        unique_missing: list[str] = []
 
         with self._lock:
             for i, text in enumerate(texts):
@@ -247,16 +386,25 @@ class CachedEmbeddingProvider:
                     results[i] = list(cached)
                 else:
                     self._misses += 1
-                    missing_indices.append(i)
-                    missing_texts.append(text)
+                    if text not in missing_by_text:
+                        missing_by_text[text] = [i]
+                        unique_missing.append(text)
+                    else:
+                        missing_by_text[text].append(i)
 
-        if missing_texts:
-            fetched = self._provider.embed(missing_texts)
+        if unique_missing:
+            fetched = self._provider.embed(unique_missing)
+            if len(fetched) != len(unique_missing):
+                raise RuntimeError(
+                    f"Embedding provider returned {len(fetched)} vectors for "
+                    f"{len(unique_missing)} unique texts"
+                )
             with self._lock:
-                for idx, text, vec in zip(missing_indices, missing_texts, fetched):
-                    tup = tuple(vec)
-                    self._put_cached_locked((model, text), tup)
-                    results[idx] = list(tup)
+                for text, vec in zip(unique_missing, fetched):
+                    compact = array("f", vec)
+                    self._put_cached_locked((model, text), compact)
+                    for idx in missing_by_text[text]:
+                        results[idx] = list(compact)
 
         return [r for r in results if r is not None]
 
@@ -282,8 +430,8 @@ class CachedEmbeddingProvider:
 
         if not is_leader:
             flight.event.wait()
-            if flight.error is not None:
-                raise flight.error
+            if flight.error_type is not None:
+                raise _reconstruct_error(flight.error_type, flight.error_message)
             if flight.vector is None:
                 raise RuntimeError("Embedding singleflight completed without vector")
             return list(flight.vector)
@@ -292,15 +440,16 @@ class CachedEmbeddingProvider:
             vectors = self._provider.embed([text])
             if not vectors:
                 raise RuntimeError("Embedding provider returned empty vector list")
-            tup = tuple(vectors[0])
-            flight.vector = tup
+            compact = array("f", vectors[0])
+            flight.vector = compact
             with self._lock:
-                self._put_cached_locked(key, tup)
+                self._put_cached_locked(key, compact)
                 self._inflight.pop(key, None)
             flight.event.set()
-            return list(tup)
+            return list(compact)
         except BaseException as exc:
-            flight.error = exc
+            flight.error_type = type(exc)
+            flight.error_message = str(exc)
             with self._lock:
                 self._inflight.pop(key, None)
             flight.event.set()

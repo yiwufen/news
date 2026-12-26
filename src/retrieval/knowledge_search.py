@@ -121,18 +121,39 @@ class KnowledgeSearcher:
             if use_online:
                 from src.retrieval.resilience import CachedEmbeddingProvider
 
-                cache_max = int(os.environ.get("EMBEDDING_CACHE_MAXSIZE", "4096"))
+                raw_max = os.environ.get("EMBEDDING_CACHE_MAXSIZE", "4096").strip()
+                try:
+                    cache_max = int(raw_max) if raw_max else 4096
+                    if cache_max < 1:
+                        cache_max = 4096
+                except ValueError:
+                    cache_max = 4096
                 provider = CachedEmbeddingProvider(provider, maxsize=cache_max)
             idx = _VI(db_path, provider)
             if idx.is_available():
                 self._vector_index = idx
                 logger.info("Dense retrieval enabled (%d vectors)", idx.indexed_count())
             else:
+                closer = getattr(provider, "close", None)
+                if callable(closer):
+                    closer()
                 logger.info(
                     "Vector index empty — run 'knowledge-cli index-vectors' to build"
                 )
         except Exception:
             logger.info("Dense retrieval unavailable (no embedding config or empty index)")
+
+    def close(self) -> None:
+        """Release owned HTTP connection pools (reranker / online embedding)."""
+        if self.reranker is not None:
+            closer = getattr(self.reranker, "close", None)
+            if callable(closer):
+                closer()
+        if self._vector_index is not None:
+            prov = getattr(self._vector_index, "_provider", None)
+            closer = getattr(prov, "close", None)
+            if callable(closer):
+                closer()
 
     # ------------------------------------------------------------------
     # Main entry point: intent-dispatched search
@@ -284,7 +305,7 @@ class KnowledgeSearcher:
 
         # 1. Hybrid recall — BM25 and dense ALWAYS run in parallel.
         bm25_hits = self._bm25_search(query, matched_entities)
-        dense_scores = self._dense_search(query)
+        dense_scores, dense_warnings = self._dense_search(query)
         existing_ids = {kid for kid, _ in bm25_hits}
         hits = list(bm25_hits) + [
             (kid, 0.0) for kid in dense_scores if kid not in existing_ids
@@ -303,6 +324,9 @@ class KnowledgeSearcher:
         if not hits:
             result = self._empty_result(request, matched_entities)
             result.retrieval_path = "no_results"
+            if dense_warnings:
+                result.warnings.extend(dense_warnings)
+                result.applied_filters["dense_retrieval"] = "degraded"
             return result
 
         pure_time = not query.entities and not query.original_query.strip() and bool(time_range)
@@ -314,25 +338,40 @@ class KnowledgeSearcher:
             profile=INTENT_PROFILES.get(query.intent),
             route_label="time_range" if pure_time else "hybrid",
         )
+        if dense_warnings:
+            result.warnings.extend(dense_warnings)
+            result.applied_filters["dense_retrieval"] = "degraded"
         return result
 
     # ------------------------------------------------------------------
     # Dense retrieval helper
     # ------------------------------------------------------------------
 
-    def _dense_search(self, query: StructuredQuery) -> dict[str, float]:
-        """Run dense retrieval if available. Returns ku_id → cosine_similarity."""
+    def _dense_search(
+        self, query: StructuredQuery
+    ) -> tuple[dict[str, float], list[dict[str, str]]]:
+        """Run dense retrieval if available.
+
+        Returns ``(ku_id -> cosine_similarity, warnings)``. Degrades explicitly
+        with ``DENSE_RETRIEVAL_DEGRADED`` on failure (including circuit open)
+        so upstream caches never store degraded/empty results as healthy.
+        """
         if self._vector_index is None:
-            return {}
+            return {}, []
         try:
             query_text = query.original_query or " ".join(query.entities)
             if not query_text.strip():
-                return {}
+                return {}, []
             hits = self._vector_index.search(query_text, top_k=60)
-            return {kid: sim for kid, sim in hits}
-        except Exception:
-            logger.warning("Dense retrieval failed", exc_info=True)
-            return {}
+            return {kid: sim for kid, sim in hits}, []
+        except Exception as exc:
+            logger.warning("Dense retrieval failed: %s", exc)
+            return {}, [
+                {
+                    "code": "DENSE_RETRIEVAL_DEGRADED",
+                    "message": f"向量检索不可用，已降级为 BM25: {exc}",
+                }
+            ]
 
     def _bm25_search(
         self,

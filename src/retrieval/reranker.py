@@ -10,10 +10,10 @@ OpenAI-compatible chat interface), configured via environment variables:
 
 from __future__ import annotations
 
-import atexit
 import logging
 import os
 import time
+import weakref
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import httpx
@@ -28,18 +28,8 @@ DEFAULT_RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 
 ONLINE_CONNECT_TIMEOUT = 2.0
 ONLINE_READ_TIMEOUT = 4.0
-ONLINE_MAX_RETRIES = 2  # 1 initial + 1 fast retry on transient 5xx/network
+ONLINE_MAX_RETRIES = 2  # 1 initial + 1 fast retry on transient 5xx/connect error
 ONLINE_RETRY_DELAY = 0.2
-
-
-def _parse_retry_after(value: str | None) -> float | None:
-    if not value:
-        return None
-    try:
-        parsed = float(value.strip())
-        return parsed if parsed > 0 else None
-    except ValueError:
-        return None
 
 
 @runtime_checkable
@@ -82,11 +72,12 @@ class SiliconFlowReranker:
         self._online = online
         self._owns_client = False
         self._client: httpx.Client | None = client
+        self._finalizer: weakref.finalize | None = None
         self._breaker: OnlineCircuitBreaker | None = circuit_breaker
 
         if online:
             if self._client is None:
-                self._client = httpx.Client(
+                pooled = httpx.Client(
                     limits=httpx.Limits(
                         max_connections=32,
                         max_keepalive_connections=16,
@@ -98,8 +89,9 @@ class SiliconFlowReranker:
                         pool=ONLINE_CONNECT_TIMEOUT,
                     ),
                 )
+                self._client = pooled
                 self._owns_client = True
-                atexit.register(self.close)
+                self._finalizer = weakref.finalize(self, pooled.close)
             if self._breaker is None:
                 from src.retrieval.resilience import OnlineCircuitBreaker
 
@@ -111,11 +103,15 @@ class SiliconFlowReranker:
 
     def close(self) -> None:
         """Close the owned pooled httpx client, if any."""
-        if self._owns_client and self._client is not None:
+        if self._finalizer is not None:
+            self._finalizer()
+            self._finalizer = None
+        elif self._owns_client and self._client is not None:
             try:
                 self._client.close()
             except Exception:
                 pass
+        if self._owns_client:
             self._client = None
 
     def rerank(
@@ -164,13 +160,17 @@ class SiliconFlowReranker:
         self, query: str, documents: list[str]
     ) -> list[tuple[int, float]]:
         """Fail-fast online rerank with pooled keep-alive + circuit breaker."""
-        assert self._client is not None
-        assert self._breaker is not None
+        from src.retrieval.resilience import parse_retry_after
 
-        with self._breaker.guard():
+        client = self._client
+        breaker = self._breaker
+        if client is None or breaker is None:
+            raise RuntimeError("Online rerank client is closed")
+
+        with breaker.guard() as guard:
             for attempt in range(ONLINE_MAX_RETRIES):
                 try:
-                    resp = self._client.post(
+                    resp = client.post(
                         f"{self._base_url}/rerank",
                         headers={"Authorization": f"Bearer {self._api_key}"},
                         json={
@@ -191,30 +191,43 @@ class SiliconFlowReranker:
                 except httpx.HTTPStatusError as exc:
                     status = exc.response.status_code
                     if status == 429:
-                        retry_after = _parse_retry_after(
+                        retry_after = parse_retry_after(
                             exc.response.headers.get("Retry-After")
                         )
-                        self._breaker.record_rate_limit(retry_after)
+                        guard.record_rate_limit(retry_after)
                         raise RuntimeError(
                             "Online rerank rate-limited (429); circuit opened"
                         ) from exc
+                    if status in (401, 403, 408):
+                        guard.record_failure()
+                        raise RuntimeError(
+                            f"Online rerank upstream auth/timeout error ({status})"
+                        ) from exc
                     if 400 <= status < 500:
-                        self._breaker.record_failure()
+                        guard.record_client_error()
                         raise RuntimeError(
                             f"Online rerank client error ({status})"
                         ) from exc
                     if attempt + 1 < ONLINE_MAX_RETRIES:
                         time.sleep(ONLINE_RETRY_DELAY)
                         continue
-                    self._breaker.record_failure()
+                    guard.record_failure()
                     raise RuntimeError(
                         f"Online rerank failed after {ONLINE_MAX_RETRIES} attempts"
                     ) from exc
-                except (httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
+                except httpx.TimeoutException as exc:
+                    guard.record_failure()
+                    raise RuntimeError(f"Online rerank timed out: {exc}") from exc
+                except (KeyError, ValueError, TypeError) as exc:
+                    guard.record_failure()
+                    raise RuntimeError(
+                        f"Online rerank malformed response: {exc}"
+                    ) from exc
+                except httpx.HTTPError as exc:
                     if attempt + 1 < ONLINE_MAX_RETRIES:
                         time.sleep(ONLINE_RETRY_DELAY)
                         continue
-                    self._breaker.record_failure()
+                    guard.record_failure()
                     raise RuntimeError(
                         f"Online rerank failed after {ONLINE_MAX_RETRIES} attempts"
                     ) from exc
