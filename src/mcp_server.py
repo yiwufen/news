@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from datetime import date
@@ -10,12 +11,14 @@ from typing import Any
 from anyio import CapacityLimiter
 from anyio.to_thread import run_sync as run_sync_in_thread
 from mcp.server.fastmcp import FastMCP
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import JSONResponse
 
-from src.admin.observability import mark_cache_hit, mark_degraded
+from src.admin.observability import (
+    get_request_observability,
+    mark_cache_hit,
+    mark_degraded,
+)
 from src.mcp_resilience import (
+    MAX_CALLER_ID_LEN,
     AsyncSingleflight,
     BulkheadPool,
     CorpusEpochReader,
@@ -24,6 +27,8 @@ from src.mcp_resilience import (
     TokenBucketRateLimiter,
     VersionedByteLRUCache,
     canonical_cache_key,
+    env_float,
+    env_int,
     is_cacheable_result,
     select_knowledge_lane,
 )
@@ -36,48 +41,79 @@ from src.schemas.query import IntentType, make_query
 _DEFAULT_THREAD_LIMIT = 19
 
 
-class MCPApiKeyMiddleware(BaseHTTPMiddleware):
-    """API Key authentication for MCP endpoints (multi-tenant + legacy compatible).
+async def _send_json_response(
+    send,
+    status: int,
+    payload: dict[str, Any],
+    *,
+    extra_headers: list[tuple[bytes, bytes]] | None = None,
+) -> None:
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers: list[tuple[bytes, bytes]] = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode("ascii")),
+    ]
+    if extra_headers:
+        headers.extend(extra_headers)
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": body, "more_body": False})
 
-    Reads ``MCP_API_KEYS`` (JSON mapping caller_id -> key or {key, rps, burst})
-    or falls back to single ``MCP_API_KEY``. When matched against a named tenant,
-    binds the trusted ``caller_id`` and optional rate-limit overrides into
-    ``request.scope["state"]`` so downstream middleware cannot be spoofed by
-    ``X-Caller-Id``.
+
+def _get_header(scope: dict[str, Any], name_lower: bytes) -> str:
+    for raw_k, raw_v in scope.get("headers") or []:
+        if raw_k.lower() == name_lower:
+            return raw_v.decode("latin-1", errors="ignore")
+    return ""
+
+
+def _parse_bearer_token(auth_header: str) -> str:
+    """RFC 6750 case-insensitive Bearer token extraction."""
+    parts = auth_header.strip().split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return ""
+
+
+class MCPApiKeyMiddleware:
+    """Pure ASGI API Key authentication for MCP endpoints (fail-closed).
+
+    Reads ``MCP_API_KEYS`` / ``MCP_API_KEY`` once at startup (fail-closed if
+    ``MCP_API_KEYS`` is malformed). Binds the trusted ``caller_id`` (including
+    ``"legacy"`` for single ``MCP_API_KEY``) and optional per-tenant rate
+    limits into ``scope["state"]`` so downstream middleware cannot be spoofed
+    by ``X-Caller-Id``.
     """
 
     def __init__(self, app, auth_config: MultiKeyAuthConfig | None = None) -> None:
-        super().__init__(app)
-        self._fixed_config = auth_config
+        self.app = app
+        self._config = auth_config if auth_config is not None else MultiKeyAuthConfig.from_env()
 
-    async def dispatch(self, request: Request, call_next):
-        if request.url.path.startswith("/mcp"):
-            cfg = self._fixed_config or MultiKeyAuthConfig.from_env()
-            if cfg.auth_enabled:
-                auth = request.headers.get("Authorization", "")
-                token = auth[7:].strip() if auth.startswith("Bearer ") else ""
-                ok, tenant = cfg.authenticate(token)
-                if not ok:
-                    return JSONResponse(
-                        {"detail": "Unauthorized"},
-                        status_code=401,
-                    )
-                if tenant is not None:
-                    state = request.scope.setdefault("state", {})
-                    state["caller_id"] = tenant.caller_id
-                    if tenant.rps is not None:
-                        state["rate_rps"] = tenant.rps
-                    if tenant.burst is not None:
-                        state["rate_burst"] = tenant.burst
-        return await call_next(request)
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if path.startswith("/mcp") and self._config.auth_enabled:
+            token = _parse_bearer_token(_get_header(scope, b"authorization"))
+            ok, tenant = self._config.authenticate(token)
+            if not ok:
+                await _send_json_response(send, 401, {"detail": "Unauthorized"})
+                return
+            if tenant is not None:
+                state = scope.setdefault("state", {})
+                state["caller_id"] = tenant.caller_id
+                if tenant.rps is not None:
+                    state["rate_rps"] = tenant.rps
+                if tenant.burst is not None:
+                    state["rate_burst"] = tenant.burst
+        await self.app(scope, receive, send)
 
 
-class MCPRateLimitMiddleware(BaseHTTPMiddleware):
-    """Per-caller token-bucket rate limiting for MCP endpoints.
+class MCPRateLimitMiddleware:
+    """Pure ASGI per-caller token-bucket rate limiting for MCP endpoints.
 
+    Zero BaseHTTPMiddleware stream-buffering overhead (fully SSE-transparent).
     Runs after ``MCPApiKeyMiddleware`` and before ``MCPCallTrackingMiddleware``.
-    Returns HTTP 429 with ``Retry-After`` on exhaustion and records a failed
-    metrics event when ``logger`` is provided.
     """
 
     def __init__(
@@ -86,16 +122,21 @@ class MCPRateLimitMiddleware(BaseHTTPMiddleware):
         limiter: TokenBucketRateLimiter | None = None,
         logger: Any | None = None,
     ) -> None:
-        super().__init__(app)
-        self._limiter = limiter or TokenBucketRateLimiter.from_env()
+        self.app = app
+        self._limiter = limiter if limiter is not None else TokenBucketRateLimiter.from_env()
         self._logger = logger
 
-    async def dispatch(self, request: Request, call_next):
-        if request.url.path.startswith("/mcp") and request.method == "POST":
-            state = request.scope.get("state") or {}
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if path.startswith("/mcp") and scope.get("method") in ("POST", "GET", "DELETE"):
+            state = scope.get("state") or {}
             caller_id = state.get("caller_id")
-            if not caller_id:
-                caller_id = request.headers.get("x-caller-id", "").strip() or "default"
+            if not isinstance(caller_id, str) or not caller_id.strip():
+                raw_hdr = _get_header(scope, b"x-caller-id").strip()
+                caller_id = raw_hdr[:MAX_CALLER_ID_LEN] if raw_hdr else "default"
             rps = state.get("rate_rps")
             burst = state.get("rate_burst")
             allowed, retry_after = self._limiter.allow(
@@ -115,16 +156,18 @@ class MCPRateLimitMiddleware(BaseHTTPMiddleware):
                         cache_hit=False,
                         degraded=True,
                     )
-                return JSONResponse(
+                await _send_json_response(
+                    send,
+                    429,
                     {
                         "detail": "Rate limit exceeded",
                         "caller_id": caller_id,
                         "retry_after": round(retry_after, 2),
                     },
-                    status_code=429,
-                    headers={"Retry-After": retry_hdr},
+                    extra_headers=[(b"retry-after", retry_hdr.encode("ascii"))],
                 )
-        return await call_next(request)
+                return
+        await self.app(scope, receive, send)
 
 
 def create_server(
@@ -172,16 +215,17 @@ def create_server(
 
     # Shared capacity limiter bounds concurrent blocking work across all tools,
     # while BulkheadPool enforces per-lane isolation & bounded wait queues.
-    thread_limit = int(os.environ.get("MCP_THREAD_LIMIT", _DEFAULT_THREAD_LIMIT))
+    lanes = bulkhead if bulkhead is not None else BulkheadPool()
+    configured_threads = env_int("MCP_THREAD_LIMIT", _DEFAULT_THREAD_LIMIT)
+    thread_limit = max(configured_threads, lanes.sync_lane_capacity_sum())
     limiter: CapacityLimiter = CapacityLimiter(thread_limit)
     res_cache = cache if cache is not None else VersionedByteLRUCache(
-        max_bytes=int(os.environ.get("MCP_CACHE_MAX_BYTES", str(32 * 1024 * 1024))),
-        max_entries=int(os.environ.get("MCP_CACHE_MAX_ENTRIES", "1024")),
-        max_ttl_seconds=float(os.environ.get("MCP_CACHE_MAX_TTL_SECONDS", "300")),
+        max_bytes=env_int("MCP_CACHE_MAX_BYTES", 32 * 1024 * 1024, minimum=1024),
+        max_entries=env_int("MCP_CACHE_MAX_ENTRIES", 1024),
+        max_ttl_seconds=env_float("MCP_CACHE_MAX_TTL_SECONDS", 300.0),
     )
     epoch_src = epoch_reader if epoch_reader is not None else CorpusEpochReader(db_path)
     flight_group = singleflight if singleflight is not None else AsyncSingleflight()
-    lanes = bulkhead if bulkhead is not None else BulkheadPool()
     cache_enabled = os.environ.get("MCP_CACHE_DISABLED", "") != "1"
 
     # ------------------------------------------------------------------
@@ -278,7 +322,7 @@ def create_server(
         """
         from src.graph.knowledge_retrieval import MAX_HOPS
         from src.orchestration.graph import run_pipeline
-        from src.schemas.enums import UnitType, is_known_unit_type
+        from src.schemas.enums import UnitType, is_known_unit_type, normalize_unit_type
 
         # Cheap validation on the event loop before occupying a worker thread.
         # 每个枚举/范围参数都返回可读错误并附合法值，让调用方 agent 能自我修正；
@@ -327,28 +371,53 @@ def create_server(
                 }
             parsed_time_range = (parts[0], parts[1])
 
+        # Normalize ONCE before both cache key and downstream query so cache
+        # keys and backend arguments can never diverge (prevents cache poisoning).
+        norm_entities = [e.strip() for e in entities if e and e.strip()]
+        norm_target = target_entity.strip() if target_entity and target_entity.strip() else None
+        norm_event_types = (
+            sorted({normalize_unit_type(t).value for t in event_types})
+            if event_types
+            else None
+        )
+        norm_edge_role = (
+            sorted({r.strip() for r in edge_role if r and r.strip()})
+            if edge_role
+            else None
+        ) or None
+        norm_edge_scope = (
+            sorted({s.strip() for s in edge_scope if s and s.strip()})
+            if edge_scope
+            else None
+        ) or None
+        norm_time_range_str = (
+            f"{parsed_time_range[0]}:{parsed_time_range[1]}"
+            if parsed_time_range is not None
+            else None
+        )
+
         structured_query = make_query(
-            entities=entities,
+            entities=norm_entities,
             intent=parsed_intent,
             time_range=parsed_time_range,
-            event_types=event_types,
+            event_types=norm_event_types,
             hops=hops,
-            target_entity=target_entity,
-            edge_role=edge_role,
-            edge_scope=edge_scope,
+            target_entity=norm_target,
+            edge_role=norm_edge_role,
+            edge_scope=norm_edge_scope,
         )
 
         cache_key = canonical_cache_key(
             "search_knowledge",
             {
-                "entities": entities,
+                "entities": norm_entities,
                 "intent": parsed_intent.value,
-                "time_range": time_range,
-                "event_types": event_types,
-                "target_entity": target_entity,
+                "time_range": norm_time_range_str,
+                "event_types": norm_event_types,
+                "target_entity": norm_target,
                 "hops": hops,
-                "edge_role": edge_role,
-                "edge_scope": edge_scope,
+                "edge_role": norm_edge_role,
+                "edge_scope": norm_edge_scope,
                 "top_k": top_k,
             },
         )
@@ -373,15 +442,20 @@ def create_server(
                     ).to_dict(),
                     limiter=limiter,
                 )
-            if cache_enabled and is_cacheable_result(result):
-                res_cache.put(cache_key, result, epoch=epoch)
+            obs = get_request_observability()
+            is_deg = bool(obs and obs.get("degraded"))
+            if cache_enabled and is_cacheable_result(result, degraded=is_deg):
+                res_cache.put(cache_key, result, epoch=epoch, degraded=is_deg)
             return result
 
         try:
             result, coalesced = await flight_group.run(
                 f"{epoch}:{cache_key}", _execute_search
             )
-            if coalesced:
+            cacheable = is_cacheable_result(result)
+            if not cacheable:
+                mark_degraded(True)
+            elif coalesced:
                 mark_cache_hit(True)
             return result
         except LaneOverloadedError as exc:
@@ -421,8 +495,10 @@ def create_server(
         """
         from src.orchestration.graph import expand_graph_detail as _expand
 
+        # Normalize ONCE so cache key and backend query use identical IDs.
+        norm_cluster_ids = sorted({c.strip() for c in cluster_ids if c and c.strip()})
         cache_key = canonical_cache_key(
-            "expand_graph_detail", {"cluster_ids": cluster_ids}
+            "expand_graph_detail", {"cluster_ids": norm_cluster_ids}
         )
         epoch = epoch_src.current() if cache_enabled else "disabled"
 
@@ -435,18 +511,23 @@ def create_server(
         async def _execute_expand() -> dict[str, Any]:
             async with lanes.acquire("fast"):
                 result = await run_sync_in_thread(
-                    lambda: _expand(cluster_ids=cluster_ids, db_path=db_path),
+                    lambda: _expand(cluster_ids=norm_cluster_ids, db_path=db_path),
                     limiter=limiter,
                 )
-            if cache_enabled and is_cacheable_result(result):
-                res_cache.put(cache_key, result, epoch=epoch)
+            obs = get_request_observability()
+            is_deg = bool(obs and obs.get("degraded"))
+            if cache_enabled and is_cacheable_result(result, degraded=is_deg):
+                res_cache.put(cache_key, result, epoch=epoch, degraded=is_deg)
             return result
 
         try:
             result, coalesced = await flight_group.run(
                 f"{epoch}:{cache_key}", _execute_expand
             )
-            if coalesced:
+            cacheable = is_cacheable_result(result)
+            if not cacheable:
+                mark_degraded(True)
+            elif coalesced:
                 mark_cache_hit(True)
             return result
         except LaneOverloadedError as exc:
