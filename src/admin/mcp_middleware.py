@@ -12,10 +12,16 @@ from src.admin.observability import (
 )
 
 _MAX_CALLER_ID_LEN = 64
+_MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB guard against oversized POST DoS
 
 
 def _extract_caller_id(scope: dict) -> str:
-    """Extract caller identifier from X-Caller-Id header (sanitized)."""
+    """Resolve caller_id: prefer trusted auth-bound state over X-Caller-Id header."""
+    state = scope.get("state")
+    if isinstance(state, dict):
+        trusted = state.get("caller_id")
+        if isinstance(trusted, str) and trusted.strip():
+            return trusted.strip()[:_MAX_CALLER_ID_LEN]
     headers = scope.get("headers") or []
     for raw_key, raw_val in headers:
         if raw_key.lower() == b"x-caller-id":
@@ -44,13 +50,39 @@ class MCPCallTrackingMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # Read full request body
+        # Read full request body (bounded, aborting cleanly on client disconnect)
         body_chunks: list[bytes] = []
+        total_bytes = 0
         more_body = True
         while more_body:
             message = await receive()
-            if message["type"] == "http.request":
-                body_chunks.append(message.get("body", b""))
+            msg_type = message.get("type")
+            if msg_type == "http.disconnect":
+                return
+            if msg_type == "http.request":
+                chunk = message.get("body", b"")
+                total_bytes += len(chunk)
+                if total_bytes > _MAX_BODY_BYTES:
+                    payload = json.dumps({"detail": "Payload too large"}).encode("utf-8")
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": 413,
+                            "headers": [
+                                (b"content-type", b"application/json"),
+                                (b"content-length", str(len(payload)).encode("ascii")),
+                            ],
+                        }
+                    )
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": payload,
+                            "more_body": False,
+                        }
+                    )
+                    return
+                body_chunks.append(chunk)
                 more_body = message.get("more_body", False)
 
         full_body = b"".join(body_chunks)
@@ -149,13 +181,17 @@ def _extract_call_meta(body: bytes) -> dict | None:
     return _parse_single(data)
 
 
-def _parse_single(data: dict) -> dict | None:
-    if data.get("method") != "tools/call":
+def _parse_single(data: object) -> dict | None:
+    if not isinstance(data, dict) or data.get("method") != "tools/call":
         return None
 
-    params = data.get("params", {})
-    tool_name = params.get("name", "unknown")
-    arguments = params.get("arguments", {})
+    params = data.get("params")
+    if not isinstance(params, dict):
+        return None
+    raw_tool_name = params.get("name", "unknown")
+    tool_name = raw_tool_name if isinstance(raw_tool_name, str) and raw_tool_name else "unknown"
+    raw_arguments = params.get("arguments")
+    arguments = raw_arguments if isinstance(raw_arguments, dict) else {}
 
     meta: dict = {"tool_name": tool_name}
 

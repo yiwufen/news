@@ -26,6 +26,7 @@ from src.knowledge_base import (
     RawDocument,
     RawDocumentRepository,
     adapt_article_to_raw_document,
+    bump_corpus_version,
 )
 from src.knowledge_extractor import KnowledgeExtractor
 from src.knowledge_graph_sync import KnowledgeGraphSync
@@ -288,6 +289,15 @@ class ContinuousPipeline:
                     for r in context.results
                 ]
                 self.log_repo.log_batch(log_records)
+                if any(
+                    r.status in ("success", "partial")
+                    and (r.units or r.entities or r.clusters)
+                    for r in context.results
+                ):
+                    try:
+                        bump_corpus_version(self._db_path)
+                    except Exception as exc:
+                        logger.warning("Failed to bump corpus_version after batch: %s", exc)
 
             docs_done += len(batch)
             if on_progress:
@@ -315,10 +325,27 @@ class ContinuousPipeline:
                         prune_result["edges_migrated"],
                         prune_result["edges_merged"],
                     )
+                    try:
+                        bump_corpus_version(self._db_path)
+                    except Exception as exc:
+                        logger.warning("Failed to bump corpus_version after prune: %s", exc)
                 all_errors.extend(prune_result["errors"])
             except Exception as exc:
                 all_errors.append(f"[graph_prune] {exc}")
                 logger.error(f"Graph prune failed: {exc}")
+
+        if not dry_run and (
+            all_units
+            or total_entities_saved > 0
+            or total_clusters_saved > 0
+            or total_nodes > 0
+            or total_edges > 0
+        ):
+            try:
+                new_ver = bump_corpus_version(self._db_path)
+                logger.info("Bumped corpus_version to %d", new_ver)
+            except Exception as exc:
+                logger.warning("Failed to bump corpus_version: %s", exc)
 
         result = ContinuousRunResult(
             nodes_created=total_nodes,
@@ -563,6 +590,14 @@ class ContinuousPipeline:
                 )
             except Exception:
                 logger.warning("Graph sync failed for %s", doc_id, exc_info=True)
+
+        if result.status in ("success", "partial") and (
+            result.units or result.entities or result.clusters
+        ):
+            try:
+                bump_corpus_version(self._db_path)
+            except Exception:
+                logger.warning("Failed to bump corpus_version for %s", doc_id, exc_info=True)
 
         return result
 
