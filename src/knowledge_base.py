@@ -798,19 +798,22 @@ class KnowledgeProcessingLogRepository(_SQLiteRepository):
 # ---------------------------------------------------------------------------
 
 
-def get_corpus_version(db_path: str = "data/news.db") -> int:
-    """Return the current monotonic ``corpus_version`` integer (0 if unset).
+def get_corpus_version(db_path: str = "data/news.db") -> int | None:
+    """Return the current monotonic ``corpus_version`` integer, or None on transient error.
 
-    Read-only safe: never creates tables or takes a write lock on the online
-    read path if the DB or ``kb_meta`` table does not exist yet.
+    Read-only safe with a short busy timeout (200ms) so online reads never
+    block the event loop or acquire write locks. Returns ``0`` when the DB or
+    ``kb_meta`` table does not exist yet; returns ``None`` on transient lock/IO
+    errors so callers preserve their last good cached epoch.
     """
     path = Path(db_path)
     if not path.exists():
         return 0
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(path)
-        conn.execute("PRAGMA busy_timeout=5000")
+        uri = f"file:{path.resolve().as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=0.2)
+        conn.execute("PRAGMA busy_timeout=200")
         row = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='kb_meta'"
         ).fetchone()
@@ -821,7 +824,7 @@ def get_corpus_version(db_path: str = "data/news.db") -> int:
         ).fetchone()
         return int(val_row[0]) if val_row and val_row[0] is not None else 0
     except Exception:
-        return 0
+        return None
     finally:
         if conn is not None:
             conn.close()
@@ -831,10 +834,11 @@ def bump_corpus_version(db_path: str = "data/news.db") -> int:
     """Atomically increment ``corpus_version`` in ``kb_meta`` and return it."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, isolation_level=None, timeout=5.0)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
+        # Set busy_timeout BEFORE journal_mode=WAL (which may acquire a write lock).
         conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS kb_meta (
@@ -857,10 +861,14 @@ def bump_corpus_version(db_path: str = "data/news.db") -> int:
         row = conn.execute(
             "SELECT value FROM kb_meta WHERE key = 'corpus_version'"
         ).fetchone()
-        conn.commit()
+        conn.execute("COMMIT")
         return int(row[0]) if row else 1
     except Exception:
-        conn.rollback()
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
         raise
     finally:
         conn.close()

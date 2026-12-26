@@ -1,11 +1,17 @@
 """MCP ingress concurrency, caching, bulkhead, and rate-limiting primitives.
 
-Implements Phase 1B from ``docs/phase-1-concurrency-design.md``:
-- ``CorpusEpochReader``: 1s-TTL cached reader of ``(corpus_version, faiss_mtime)``
-- ``VersionedByteLRUCache``: byte-bounded UTF-8 JSON cache with epoch + TTL invalidation
-- ``AsyncSingleflight``: cancellation-safe (``asyncio.shield``) concurrent request coalescer
-- ``BulkheadPool`` / ``LaneLimiter``: per-lane concurrency + bounded queue load shedding
-- ``MultiKeyAuthConfig`` / ``TokenBucketRateLimiter``: multi-tenant API key auth & rate limiting
+Implements Phase 1B from ``docs/phase-1-concurrency-design.md`` (hardened for
+single-event-loop ASGI serving on Python 3.13+):
+- ``CorpusEpochReader``: 1s-TTL cached reader of ``(corpus_version, vector_sig)``
+  that preserves the last good epoch on transient DB lock errors.
+- ``VersionedByteLRUCache``: byte-bounded UTF-8 JSON cache with epoch + TTL
+  invalidation and deep-copy decode isolation (single event-loop thread model).
+- ``AsyncSingleflight``: ref-counted, cancellation-safe (``asyncio.shield``)
+  concurrent coalescer that cancels orphan tasks when all waiters disconnect.
+- ``BulkheadPool`` / ``LaneLimiter``: atomic bounded-queue load shedding +
+  zero-leak ``asyncio.timeout`` semaphore acquisition.
+- ``MultiKeyAuthConfig`` / ``TokenBucketRateLimiter``: fail-closed multi-tenant
+  API key auth & per-caller O(1) token-bucket rate limiting.
 """
 
 from __future__ import annotations
@@ -16,6 +22,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import time
 from collections import OrderedDict
@@ -30,14 +37,48 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
+MAX_CALLER_ID_LEN = 64
+
 
 # ---------------------------------------------------------------------------
-# Corpus epoch reader (1s TTL cached)
+# Safe environment parsers
+# ---------------------------------------------------------------------------
+
+
+def env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= minimum else default
+    except ValueError:
+        return default
+
+
+def env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) and val > 0 else default
+    except ValueError:
+        return default
+
+
+# ---------------------------------------------------------------------------
+# Corpus epoch reader (1s TTL cached, fail-preserve on transient lock)
 # ---------------------------------------------------------------------------
 
 
 class CorpusEpochReader:
-    """Reads ``(corpus_version, faiss_mtime_ns)`` with a short in-memory TTL."""
+    """Reads ``(corpus_version, vector_mtime_ns)`` with a short in-memory TTL.
+
+    Watches ``manifest.json`` (Phase 1A atomic layout) falling back to legacy
+    ``faiss.index``. Preserves the last known epoch on transient SQLite errors
+    instead of downgrading to ``"0:..."`` (prevents cache flush storms).
+    """
 
     def __init__(
         self,
@@ -47,24 +88,34 @@ class CorpusEpochReader:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._db_path = db_path
-        self._faiss_path = Path(db_path).parent / "vector_db" / "faiss.index"
+        vec_dir = Path(db_path).parent / "vector_db"
+        self._manifest_path = vec_dir / "manifest.json"
+        self._faiss_path = vec_dir / "faiss.index"
         self._ttl = max(0.0, ttl_seconds)
         self._clock = clock
         self._cached_epoch: str = "0:0"
-        self._expires_at: float = 0.0
+        self._last_good_ver: int = 0
+        self._expires_at: float = float("-inf")
 
-    def _read_faiss_mtime_ns(self) -> int:
-        try:
-            return self._faiss_path.stat().st_mtime_ns
-        except OSError:
-            return 0
+    def _read_vector_mtime_ns(self) -> int:
+        for path in (self._manifest_path, self._faiss_path):
+            try:
+                return path.stat().st_mtime_ns
+            except OSError:
+                continue
+        return 0
 
     def current(self) -> str:
         now = self._clock()
         if now < self._expires_at:
             return self._cached_epoch
         ver = get_corpus_version(self._db_path)
-        mtime_ns = self._read_faiss_mtime_ns()
+        if ver is None:
+            # Transient read failure: keep last known version, retry after TTL.
+            self._expires_at = now + self._ttl
+            return self._cached_epoch
+        self._last_good_ver = ver
+        mtime_ns = self._read_vector_mtime_ns()
         epoch = f"{ver}:{mtime_ns}"
         self._cached_epoch = epoch
         self._expires_at = now + self._ttl
@@ -72,7 +123,7 @@ class CorpusEpochReader:
 
     def invalidate(self) -> None:
         """Force the next ``current()`` call to re-read from disk."""
-        self._expires_at = 0.0
+        self._expires_at = float("-inf")
 
 
 # ---------------------------------------------------------------------------
@@ -81,30 +132,37 @@ class CorpusEpochReader:
 
 
 def canonical_cache_key(tool_name: str, params: dict[str, Any]) -> str:
-    """Build a deterministic cache key for normalized MCP tool parameters."""
+    """Build a deterministic cache key for already-normalized MCP tool parameters."""
     norm: dict[str, Any] = {}
     for k, v in sorted(params.items()):
         if v is None:
             continue
-        if k in ("entities", "event_types", "edge_role", "edge_scope", "cluster_ids") and isinstance(v, list):
-            # Deduplicate + sort for order-insensitive set-like filters
-            # Keep entities order for RELATIONSHIP_QUERY/COMPARATIVE_ANALYSIS via tool-level param
+        if isinstance(v, list):
+            if not v:
+                continue
             if k == "entities" and params.get("intent") in (
                 "RELATIONSHIP_QUERY",
                 "COMPARATIVE_ANALYSIS",
             ):
                 norm[k] = [str(x).strip() for x in v]
-            else:
+            elif k in ("entities", "event_types", "edge_role", "edge_scope", "cluster_ids"):
                 norm[k] = sorted({str(x).strip() for x in v})
+            else:
+                norm[k] = v
         else:
             norm[k] = v
-    raw = json.dumps({"tool": tool_name, "params": norm}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    raw = json.dumps(
+        {"tool": tool_name, "params": norm},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def is_cacheable_result(result: Any) -> bool:
+def is_cacheable_result(result: Any, *, degraded: bool = False) -> bool:
     """Return False for errors, warnings, or degraded payloads (never poison cache)."""
-    if not isinstance(result, dict):
+    if degraded or not isinstance(result, dict):
         return False
     if "error" in result:
         return False
@@ -114,6 +172,9 @@ def is_cacheable_result(result: Any) -> bool:
         return False
     if result.get("warnings"):
         return False
+    # Graph-detail responses (to_graph_dict) omit errors but set used=False on failure.
+    if result.get("used") is False:
+        return False
     retrieval = result.get("retrieval")
     if isinstance(retrieval, dict) and retrieval.get("warnings"):
         return False
@@ -121,7 +182,7 @@ def is_cacheable_result(result: Any) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Byte-bounded, versioned LRU cache
+# Byte-bounded, versioned LRU cache (single event-loop thread model)
 # ---------------------------------------------------------------------------
 
 
@@ -135,10 +196,9 @@ class _CacheEntry:
 class VersionedByteLRUCache:
     """In-process byte-bounded LRU cache keyed by query hash + corpus epoch.
 
-    Stores compact UTF-8 JSON bytes so:
-    1. Memory usage is strictly bounded by ``max_bytes`` (protects small hosts).
-    2. ``get()`` decodes a fresh dict on every hit (zero mutable aliasing).
-    3. Entries invalidate automatically when ``epoch`` changes or ``max_ttl`` expires.
+    Designed for single-event-loop async access. Stores compact UTF-8 JSON
+    bytes so memory is strictly bounded by ``max_bytes`` and every ``get()``
+    returns a freshly decoded dict (zero mutable aliasing).
     """
 
     def __init__(
@@ -201,8 +261,15 @@ class VersionedByteLRUCache:
         self._hits += 1
         return json.loads(entry.payload.decode("utf-8"))
 
-    def put(self, key: str, value: dict[str, Any], *, epoch: str) -> bool:
-        if not is_cacheable_result(value):
+    def put(
+        self,
+        key: str,
+        value: dict[str, Any],
+        *,
+        epoch: str,
+        degraded: bool = False,
+    ) -> bool:
+        if not is_cacheable_result(value, degraded=degraded):
             return False
         raw = json.dumps(
             value, ensure_ascii=False, separators=(",", ":")
@@ -231,22 +298,26 @@ class VersionedByteLRUCache:
 
 
 # ---------------------------------------------------------------------------
-# AsyncSingleflight (cancellation-safe via asyncio.shield)
+# AsyncSingleflight (ref-counted + cancellation-safe via asyncio.shield)
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class _AsyncFlight:
     task: asyncio.Task[Any]
+    waiters: int = 0
+    had_coalesced: bool = False
 
 
 class AsyncSingleflight:
     """Coalesce concurrent async calls sharing the same key.
 
-    Waiters await ``asyncio.shield(flight.task)`` so cancelling one caller
-    never cancels sibling callers awaiting the same in-flight computation.
-    The inflight registry entry is guaranteed to be cleaned up via
-    ``done_callback`` on completion, error, or cancellation.
+    - Waiters await ``asyncio.shield(flight.task)`` so cancelling one caller
+      never cancels sibling callers awaiting the same computation.
+    - Tracks ``flight.waiters`` reference count: if ALL callers cancel
+      (``waiters == 0``), the underlying task is cancelled immediately so no
+      orphan zombie tasks remain queued in bulkheads.
+    - Guarantees inflight registry cleanup via ``done_callback``.
     """
 
     def __init__(self) -> None:
@@ -263,38 +334,48 @@ class AsyncSingleflight:
     ) -> tuple[T, bool]:
         """Run ``factory`` or join an existing flight for ``key``.
 
-        Returns ``(result, coalesced)`` where ``coalesced=True`` indicates
-        this caller joined an already-running leader task.
+        Returns ``(result, coalesced)``.
         """
         existing = self._inflight.get(key)
         if existing is not None:
-            result = await asyncio.shield(existing.task)
-            # Defensive copy for coalesced dict/list responses to prevent aliasing
-            if isinstance(result, (dict, list)):
+            flight = existing
+            coalesced = True
+            flight.had_coalesced = True
+        else:
+            task: asyncio.Task[T] = asyncio.create_task(factory())
+            flight = _AsyncFlight(task=task)
+            self._inflight[key] = flight
+            coalesced = False
+
+            def _cleanup(done_task: asyncio.Task[Any]) -> None:
+                if self._inflight.get(key) is flight:
+                    self._inflight.pop(key, None)
+                if not done_task.cancelled():
+                    try:
+                        done_task.exception()
+                    except Exception:
+                        pass
+
+            task.add_done_callback(_cleanup)
+
+        flight.waiters += 1
+        try:
+            result = await asyncio.shield(flight.task)
+        except asyncio.CancelledError:
+            flight.waiters -= 1
+            if flight.waiters <= 0 and not flight.task.done():
+                flight.task.cancel()
+            raise
+        else:
+            flight.waiters -= 1
+            # Deep-copy mutable dict/list whenever multiple callers share a flight
+            if flight.had_coalesced and isinstance(result, (dict, list)):
                 result = copy.deepcopy(result)
-            return cast(T, result), True
-
-        task: asyncio.Task[T] = asyncio.create_task(factory())
-        flight = _AsyncFlight(task=task)
-        self._inflight[key] = flight
-
-        def _cleanup(done_task: asyncio.Task[Any]) -> None:
-            if self._inflight.get(key) is flight:
-                self._inflight.pop(key, None)
-            # Retrieve exception so unawaited detached tasks don't emit warnings
-            if not done_task.cancelled():
-                try:
-                    done_task.exception()
-                except Exception:
-                    pass
-
-        task.add_done_callback(_cleanup)
-        result = await asyncio.shield(task)
-        return result, False
+            return cast(T, result), coalesced
 
 
 # ---------------------------------------------------------------------------
-# Bulkhead lane limiter (bounded concurrency + bounded queue + acquire timeout)
+# Bulkhead lane limiter (atomic bounded queue + zero-leak asyncio.timeout)
 # ---------------------------------------------------------------------------
 
 
@@ -315,12 +396,14 @@ class LaneConfig:
 
 
 class LaneLimiter:
-    """Async bulkhead lane with bounded concurrency, bounded wait queue, and timeout."""
+    """Async bulkhead lane with atomic bounded queue and zero-leak timeout."""
 
     def __init__(self, name: str, config: LaneConfig) -> None:
         self.name = name
         self.config = config
-        self._sem = asyncio.Semaphore(max(1, config.max_concurrency))
+        self._max_concurrency = max(1, config.max_concurrency)
+        self._max_queue = max(0, config.max_queue)
+        self._sem = asyncio.Semaphore(self._max_concurrency)
         self._active = 0
         self._waiting = 0
 
@@ -334,22 +417,20 @@ class LaneLimiter:
 
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[None]:
-        if (
-            self._active >= self.config.max_concurrency
-            and self._waiting >= self.config.max_queue
-        ):
+        # Atomic total-capacity check before any await eliminates burst bypass.
+        if self._active + self._waiting >= self._max_concurrency + self._max_queue:
             raise LaneOverloadedError(self.name, "queue_full")
 
         self._waiting += 1
         acquired = False
         try:
-            try:
-                await asyncio.wait_for(
-                    self._sem.acquire(), timeout=self.config.acquire_timeout
-                )
+            # Native Python 3.13 asyncio.timeout runs in the same task (no child
+            # task wrapper like wait_for), eliminating semaphore permit leaks.
+            async with asyncio.timeout(self.config.acquire_timeout):
+                await self._sem.acquire()
                 acquired = True
-            except TimeoutError as exc:
-                raise LaneOverloadedError(self.name, "acquire_timeout") from exc
+        except TimeoutError as exc:
+            raise LaneOverloadedError(self.name, "acquire_timeout") from exc
         finally:
             self._waiting -= 1
 
@@ -362,52 +443,30 @@ class LaneLimiter:
                 self._sem.release()
 
 
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        val = int(raw)
-        return val if val >= 1 else default
-    except ValueError:
-        return default
-
-
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        val = float(raw)
-        return val if val > 0 else default
-    except ValueError:
-        return default
-
-
 class BulkheadPool:
     """Manages isolated lanes: market, fast, standard, heavy."""
 
     def __init__(self, configs: dict[str, LaneConfig] | None = None) -> None:
         default_configs = {
             "market": LaneConfig(
-                max_concurrency=_env_int("MCP_LANE_MARKET_CONCURRENCY", 32),
-                max_queue=_env_int("MCP_LANE_MARKET_QUEUE", 64),
-                acquire_timeout=_env_float("MCP_LANE_MARKET_TIMEOUT", 3.0),
+                max_concurrency=env_int("MCP_LANE_MARKET_CONCURRENCY", 32),
+                max_queue=env_int("MCP_LANE_MARKET_QUEUE", 64, minimum=0),
+                acquire_timeout=env_float("MCP_LANE_MARKET_TIMEOUT", 3.0),
             ),
             "fast": LaneConfig(
-                max_concurrency=_env_int("MCP_LANE_FAST_CONCURRENCY", 8),
-                max_queue=_env_int("MCP_LANE_FAST_QUEUE", 16),
-                acquire_timeout=_env_float("MCP_LANE_FAST_TIMEOUT", 5.0),
+                max_concurrency=env_int("MCP_LANE_FAST_CONCURRENCY", 8),
+                max_queue=env_int("MCP_LANE_FAST_QUEUE", 16, minimum=0),
+                acquire_timeout=env_float("MCP_LANE_FAST_TIMEOUT", 5.0),
             ),
             "standard": LaneConfig(
-                max_concurrency=_env_int("MCP_LANE_STANDARD_CONCURRENCY", 8),
-                max_queue=_env_int("MCP_LANE_STANDARD_QUEUE", 24),
-                acquire_timeout=_env_float("MCP_LANE_STANDARD_TIMEOUT", 10.0),
+                max_concurrency=env_int("MCP_LANE_STANDARD_CONCURRENCY", 8),
+                max_queue=env_int("MCP_LANE_STANDARD_QUEUE", 24, minimum=0),
+                acquire_timeout=env_float("MCP_LANE_STANDARD_TIMEOUT", 10.0),
             ),
             "heavy": LaneConfig(
-                max_concurrency=_env_int("MCP_LANE_HEAVY_CONCURRENCY", 3),
-                max_queue=_env_int("MCP_LANE_HEAVY_QUEUE", 6),
-                acquire_timeout=_env_float("MCP_LANE_HEAVY_TIMEOUT", 8.0),
+                max_concurrency=env_int("MCP_LANE_HEAVY_CONCURRENCY", 3),
+                max_queue=env_int("MCP_LANE_HEAVY_QUEUE", 6, minimum=0),
+                acquire_timeout=env_float("MCP_LANE_HEAVY_TIMEOUT", 8.0),
             ),
         }
         effective = configs if configs is not None else default_configs
@@ -417,6 +476,14 @@ class BulkheadPool:
 
     def lane(self, name: str) -> LaneLimiter:
         return self._lanes[name]
+
+    def sync_lane_capacity_sum(self) -> int:
+        """Sum of max_concurrency across blocking sync-thread lanes."""
+        return sum(
+            self._lanes[n]._max_concurrency
+            for n in ("fast", "standard", "heavy")
+            if n in self._lanes
+        )
 
     def acquire(self, name: str) -> AbstractAsyncContextManager[None]:
         return self._lanes[name].acquire()
@@ -430,7 +497,7 @@ def select_knowledge_lane(intent: str, hops: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Multi-tenant API key config + Token-bucket rate limiter
+# Fail-closed multi-tenant API key config + Token-bucket rate limiter
 # ---------------------------------------------------------------------------
 
 
@@ -442,59 +509,103 @@ class TenantKeySpec:
     burst: float | None = None
 
 
+def _parse_positive_finite(val: Any, field_name: str, caller_id: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(
+            f"MCP_API_KEYS[{caller_id!r}].{field_name} must be a positive number"
+        )
+    fval = float(val)
+    if not math.isfinite(fval) or fval <= 0:
+        raise ValueError(
+            f"MCP_API_KEYS[{caller_id!r}].{field_name} must be finite and > 0"
+        )
+    return fval
+
+
 class MultiKeyAuthConfig:
-    """Resolves Bearer tokens against ``MCP_API_KEYS`` (JSON) or legacy ``MCP_API_KEY``."""
+    """Fail-closed Bearer auth config for ``MCP_API_KEYS`` + legacy ``MCP_API_KEY``."""
 
     def __init__(
         self,
         *,
         tenants: list[TenantKeySpec] | None = None,
         legacy_key: str | None = None,
+        auth_required: bool = False,
     ) -> None:
         self._tenants: list[TenantKeySpec] = list(tenants) if tenants else []
         self._legacy_key: str = (legacy_key or "").strip()
+        self._auth_required = bool(auth_required or self._tenants or self._legacy_key)
 
     @classmethod
     def from_env(cls) -> MultiKeyAuthConfig:
         raw_multi = os.environ.get("MCP_API_KEYS", "").strip()
+        legacy = os.environ.get("MCP_API_KEY", "").strip()
         tenants: list[TenantKeySpec] = []
+
         if raw_multi:
             try:
                 parsed = json.loads(raw_multi)
-                if isinstance(parsed, dict):
-                    for caller_id, entry in parsed.items():
-                        if isinstance(entry, str) and entry.strip():
-                            tenants.append(
-                                TenantKeySpec(caller_id=str(caller_id), api_key=entry.strip())
-                            )
-                        elif isinstance(entry, dict) and str(entry.get("key", "")).strip():
-                            rps = entry.get("rps")
-                            burst = entry.get("burst")
-                            tenants.append(
-                                TenantKeySpec(
-                                    caller_id=str(caller_id),
-                                    api_key=str(entry["key"]).strip(),
-                                    rps=float(rps) if rps is not None else None,
-                                    burst=float(burst) if burst is not None else None,
-                                )
-                            )
-            except Exception:
-                logger.warning("Invalid MCP_API_KEYS JSON; ignoring multi-key config")
-        legacy = os.environ.get("MCP_API_KEY", "").strip()
-        return cls(tenants=tenants, legacy_key=legacy)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid MCP_API_KEYS JSON: {exc}") from exc
+            if not isinstance(parsed, dict) or not parsed:
+                raise ValueError("MCP_API_KEYS must be a non-empty JSON object")
+
+            for raw_caller_id, entry in parsed.items():
+                caller_id = str(raw_caller_id).strip()[:MAX_CALLER_ID_LEN]
+                if not caller_id:
+                    raise ValueError("MCP_API_KEYS contains empty caller_id")
+                if isinstance(entry, str):
+                    key = entry.strip()
+                    if not key:
+                        raise ValueError(f"MCP_API_KEYS[{caller_id!r}] has empty key")
+                    tenants.append(TenantKeySpec(caller_id=caller_id, api_key=key))
+                elif isinstance(entry, dict):
+                    key = str(entry.get("key", "")).strip()
+                    if not key:
+                        raise ValueError(f"MCP_API_KEYS[{caller_id!r}].key is empty")
+                    rps = (
+                        _parse_positive_finite(entry["rps"], "rps", caller_id)
+                        if entry.get("rps") is not None
+                        else None
+                    )
+                    burst = (
+                        _parse_positive_finite(entry["burst"], "burst", caller_id)
+                        if entry.get("burst") is not None
+                        else None
+                    )
+                    tenants.append(
+                        TenantKeySpec(
+                            caller_id=caller_id,
+                            api_key=key,
+                            rps=rps,
+                            burst=burst,
+                        )
+                    )
+                else:
+                    raise ValueError(
+                        f"MCP_API_KEYS[{caller_id!r}] must be a key string or object"
+                    )
+
+            if not tenants:
+                raise ValueError("MCP_API_KEYS yielded zero valid tenants")
+
+        return cls(
+            tenants=tenants,
+            legacy_key=legacy,
+            auth_required=bool(raw_multi or legacy),
+        )
 
     @property
     def auth_enabled(self) -> bool:
-        return bool(self._tenants or self._legacy_key)
+        return self._auth_required
 
     def authenticate(self, bearer_token: str) -> tuple[bool, TenantKeySpec | None]:
         """Validate ``bearer_token``.
 
-        Returns ``(ok, matched_tenant)``:
-        - If auth is disabled -> ``(True, None)``
-        - If matched a named tenant in ``MCP_API_KEYS`` -> ``(True, tenant)``
-        - If matched legacy ``MCP_API_KEY`` -> ``(True, None)``
-        - Otherwise -> ``(False, None)``
+        - Auth disabled -> ``(True, None)``
+        - Named tenant match -> ``(True, tenant)``
+        - Legacy ``MCP_API_KEY`` match -> ``(True, TenantKeySpec(caller_id="legacy", ...))``
+        - Invalid/missing token -> ``(False, None)``
         """
         if not self.auth_enabled:
             return True, None
@@ -504,7 +615,7 @@ class MultiKeyAuthConfig:
             if hmac.compare_digest(bearer_token, tenant.api_key):
                 return True, tenant
         if self._legacy_key and hmac.compare_digest(bearer_token, self._legacy_key):
-            return True, None
+            return True, TenantKeySpec(caller_id="legacy", api_key=self._legacy_key)
         return False, None
 
 
@@ -527,8 +638,16 @@ class TokenBucketRateLimiter:
         clock: Callable[[], float] = time.monotonic,
         max_callers: int = 1024,
     ) -> None:
-        self._default_rps = default_rps
-        self._default_burst = default_burst
+        self._default_rps = (
+            float(default_rps)
+            if default_rps is not None and math.isfinite(default_rps) and default_rps > 0
+            else None
+        )
+        self._default_burst = (
+            max(1.0, float(default_burst))
+            if default_burst is not None and math.isfinite(default_burst) and default_burst > 0
+            else None
+        )
         self._clock = clock
         self._max_callers = max(16, max_callers)
         self._buckets: OrderedDict[str, _Bucket] = OrderedDict()
@@ -537,8 +656,22 @@ class TokenBucketRateLimiter:
     def from_env(cls) -> TokenBucketRateLimiter:
         raw_rps = os.environ.get("MCP_DEFAULT_RPS", "").strip()
         raw_burst = os.environ.get("MCP_DEFAULT_BURST", "").strip()
-        rps = float(raw_rps) if raw_rps and float(raw_rps) > 0 else None
-        burst = float(raw_burst) if raw_burst and float(raw_burst) > 0 else None
+        rps: float | None = None
+        burst: float | None = None
+        if raw_rps:
+            try:
+                parsed_rps = float(raw_rps)
+                if math.isfinite(parsed_rps) and parsed_rps > 0:
+                    rps = parsed_rps
+            except ValueError:
+                logger.warning("Ignoring invalid MCP_DEFAULT_RPS=%r", raw_rps)
+        if raw_burst:
+            try:
+                parsed_burst = float(raw_burst)
+                if math.isfinite(parsed_burst) and parsed_burst > 0:
+                    burst = max(1.0, parsed_burst)
+            except ValueError:
+                logger.warning("Ignoring invalid MCP_DEFAULT_BURST=%r", raw_burst)
         if rps is not None and burst is None:
             burst = max(1.0, rps * 2.0)
         return cls(default_rps=rps, default_burst=burst)
@@ -552,24 +685,31 @@ class TokenBucketRateLimiter:
     ) -> tuple[bool, float]:
         """Consume 1 token for ``caller_id``.
 
-        Returns ``(allowed, retry_after_seconds)``. If neither caller nor
-        default limits are configured, always allows.
+        When a tenant specifies a custom ``rps`` without an explicit ``burst``,
+        derives ``max(1.0, rps * 2.0)`` rather than inheriting an unrelated
+        global ``default_burst``. Always enforces ``eff_burst >= 1.0``.
         """
-        eff_rps = rps if rps is not None else self._default_rps
-        if eff_rps is None or eff_rps <= 0:
+        safe_caller = (caller_id or "default").strip()[:MAX_CALLER_ID_LEN] or "default"
+
+        if rps is not None and math.isfinite(rps) and rps > 0:
+            eff_rps = float(rps)
+            if burst is not None and math.isfinite(burst) and burst > 0:
+                eff_burst = max(1.0, float(burst))
+            else:
+                eff_burst = max(1.0, eff_rps * 2.0)
+        elif self._default_rps is not None:
+            eff_rps = self._default_rps
+            if burst is not None and math.isfinite(burst) and burst > 0:
+                eff_burst = max(1.0, float(burst))
+            elif self._default_burst is not None:
+                eff_burst = max(1.0, self._default_burst)
+            else:
+                eff_burst = max(1.0, eff_rps * 2.0)
+        else:
             return True, 0.0
-        eff_burst = (
-            burst
-            if burst is not None and burst > 0
-            else (
-                self._default_burst
-                if self._default_burst is not None and self._default_burst > 0
-                else max(1.0, eff_rps * 2.0)
-            )
-        )
 
         now = self._clock()
-        bucket = self._buckets.get(caller_id)
+        bucket = self._buckets.get(safe_caller)
         if bucket is None:
             while len(self._buckets) >= self._max_callers:
                 self._buckets.popitem(last=False)
@@ -579,9 +719,9 @@ class TokenBucketRateLimiter:
                 rps=eff_rps,
                 burst=eff_burst,
             )
-            self._buckets[caller_id] = bucket
+            self._buckets[safe_caller] = bucket
         else:
-            self._buckets.move_to_end(caller_id)
+            self._buckets.move_to_end(safe_caller)
             elapsed = max(0.0, now - bucket.last_refill)
             bucket.rps = eff_rps
             bucket.burst = eff_burst
