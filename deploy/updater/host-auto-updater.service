@@ -1,0 +1,35 @@
+# host-auto-updater.service
+# Runs the pull-only host updater once for all enabled apps in apps.json.
+# Triggered daily by host-auto-updater.timer, or manually anytime via:
+#   sudo systemctl start host-auto-updater.service
+#
+# Install:
+#   mkdir -p /home/deployer/ops
+#   cp deploy/updater/apps.example.json /home/deployer/ops/updater-apps.json
+#   # Edit /home/deployer/ops/updater-apps.json if repo paths or user differ
+#   sudo cp deploy/updater/host-auto-updater.service /etc/systemd/system/
+#   sudo cp deploy/updater/host-auto-updater.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now host-auto-updater.timer
+
+[Unit]
+Description=Host Pull-Only Auto Updater (fin-trace, news, ...)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=deployer
+Group=deployer
+# 如主机访问 GitHub/GHCR 需走本地代理，取消下方注释或使用 systemd drop-in 配置：
+# Environment="HTTP_PROXY=http://127.0.0.1:7890"
+# Environment="HTTPS_PROXY=http://127.0.0.1:7890"
+# Environment="NO_PROXY=localhost,127.0.0.1"
+ExecStart=/usr/bin/python3 /home/deployer/knowledge/repo/deploy/updater/host_updater.py --config /home/deployer/ops/updater-apps.json
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=3600
+
+[Install]
+WantedBy=multi-user.target

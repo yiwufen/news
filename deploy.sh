@@ -24,10 +24,30 @@
 
 set -euo pipefail
 
-REPO_DIR="/home/deployer/knowledge/repo"
-ENV_FILE="/home/deployer/knowledge/.env"
-DATA_DIR="/home/deployer/knowledge/data"
+REPO_DIR="${REPO_DIR:-/home/deployer/knowledge/repo}"
+ENV_FILE="${ENV_FILE:-/home/deployer/knowledge/.env}"
+DATA_DIR="${DATA_DIR:-/home/deployer/knowledge/data}"
 DOMAIN="${DOMAIN:-localhost}"
+RETRY_ATTEMPTS="${RETRY_ATTEMPTS:-3}"
+RETRY_BASE_DELAY="${RETRY_BASE_DELAY:-15}"
+
+with_retry() {
+    local desc="$1" attempt=1 delay
+    shift
+    while true; do
+        if "$@"; then
+            return 0
+        fi
+        if [ "$attempt" -ge "$RETRY_ATTEMPTS" ]; then
+            echo "ERROR: ${desc} failed after ${attempt} attempts" >&2
+            return 1
+        fi
+        delay=$((RETRY_BASE_DELAY * attempt))
+        echo "WARN: ${desc} failed (attempt ${attempt}), retrying in ${delay}s..." >&2
+        attempt=$((attempt + 1))
+        sleep "$delay"
+    done
+}
 
 echo "=== knowledge-cli deploy ==="
 echo "DOMAIN=${DOMAIN}"
@@ -36,13 +56,13 @@ echo ""
 # --- 0. Verify env file ---
 if [ ! -f "${ENV_FILE}" ]; then
     echo "ERROR: ${ENV_FILE} not found."
-    echo "  cp /home/deployer/knowledge/repo/.env.example ${ENV_FILE}"
+    echo "  cp ${REPO_DIR}/.env.example ${ENV_FILE}"
     echo "  Then edit ${ENV_FILE} with your API keys and passwords."
     exit 1
 fi
 
-# Caller-supplied IMAGE_TAG (CI passes sha-<commit>) must be captured before
-# `set -a; source` below, which would re-export the stale persisted value.
+# Caller-supplied IMAGE_TAG (updater/manual passes sha-<commit>) must be captured
+# before `set -a; source` below, which would re-export the stale persisted value.
 REQUESTED_TAG="${IMAGE_TAG:-}"
 
 # Load env vars into shell so ${NEO4J_PASSWORD} interpolation works
@@ -52,17 +72,6 @@ set +a
 export DOMAIN
 IMAGE_TAG="${REQUESTED_TAG:-${IMAGE_TAG:-master}}"
 export IMAGE_TAG
-
-# Persist the deployed tag: the ingestion/fetch systemd units run
-# `docker compose run --rm mcp ...` outside this script and must resolve
-# the same image the service containers run.
-if [ -n "${REQUESTED_TAG}" ]; then
-    if grep -q '^IMAGE_TAG=' "${ENV_FILE}"; then
-        sed -i "s|^IMAGE_TAG=.*|IMAGE_TAG=${IMAGE_TAG}|" "${ENV_FILE}"
-    else
-        echo "IMAGE_TAG=${IMAGE_TAG}" >> "${ENV_FILE}"
-    fi
-fi
 
 # --- 1. Pull latest code ---
 cd "${REPO_DIR}"
@@ -96,7 +105,20 @@ mkdir -p "${DATA_DIR}"
 # host, configure the proxy at the daemon level (systemd drop-in for
 # docker.service) — shell-level HTTP_PROXY exports do not affect `pull`.
 echo "[2/4] Pulling images (IMAGE_TAG=${IMAGE_TAG})..."
-docker compose --env-file "${ENV_FILE}" pull mcp admin
+with_retry "docker compose pull (${IMAGE_TAG})" \
+    docker compose --env-file "${ENV_FILE}" pull mcp admin
+
+# Persist the deployed tag only AFTER images are pulled successfully so a
+# failed pull never leaves `.env` pointing at an unpulled tag. The ingestion
+# and fetch systemd units run `docker compose run --rm mcp ...` outside this
+# script and must resolve the same image the service containers run.
+if [ -n "${REQUESTED_TAG}" ]; then
+    if grep -q '^IMAGE_TAG=' "${ENV_FILE}"; then
+        sed -i "s|^IMAGE_TAG=.*|IMAGE_TAG=${IMAGE_TAG}|" "${ENV_FILE}"
+    else
+        echo "IMAGE_TAG=${IMAGE_TAG}" >> "${ENV_FILE}"
+    fi
+fi
 
 echo "[2a] Recreating containers..."
 docker compose --env-file "${ENV_FILE}" up -d --no-build --remove-orphans

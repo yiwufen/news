@@ -1,32 +1,25 @@
 # CI/CD pipeline for the knowledge-cli service.
 #
-# Three stages:
-#   1. test   — quality gate (pytest + pyright), runs on every push/PR.
-#   2. build  — build the Docker images with BuildKit and push them to GHCR
-#               (ghcr.io/yiwufen/news-mcp, news-admin). Pushing only happens
-#               on master; PRs build without pushing to catch Dockerfile
-#               breakage early. What CI builds here is exactly what
-#               production runs — the server never builds images itself.
-#   3. deploy — SSH into the legacy cloud host and run deploy.sh (pull-only),
-#               MANUAL-ONLY since the 2026-09 WSL migration: production now
-#               runs on a home WSL2 host behind NAT that CI cannot reach, so
-#               routine deploys execute deploy.sh locally on that host.
-#               This job stays as an explicit human-triggered path (Actions
-#               → CI → Run workflow, master only) and still targets the
-#               legacy host via SERVER_* secrets. Zero
-#               sudo: deployer is in the docker group, deploy.sh is pure
-#               `docker compose`. systemd unit changes stay manual (they
-#               need root) and are intentionally NOT automated here.
+# Two stages (pull-only deployment):
+#   1. test  — quality gate (pytest + pyright), runs on every push/PR.
+#   2. build — build the Docker images with BuildKit and push them to GHCR
+#              (ghcr.io/yiwufen/news-mcp, news-admin). Pushing only happens
+#              on master; PRs build without pushing to catch Dockerfile
+#              breakage early. What CI builds here is exactly what
+#              production runs — the host never builds images itself.
 #
-# Secrets (repo → Settings → Secrets and variables → Actions):
-#   SERVER_SSH_KEY — ed25519 private key for the `deployer` user (see deploy/README)
-#   SERVER_HOST    — production host IP, e.g. 182.61.1.77
-#   SERVER_USER    — ssh user, e.g. deployer
-#   GHCR login uses the built-in GITHUB_TOKEN (packages: write) — no extra
-#   secret. New GHCR packages are created PRIVATE by default even though the
-#   repo is public: after the first push, flip them to public in package
-#   settings (anonymous pulls then work) or `docker login ghcr.io` once on
-#   the production host with a read:packages PAT; see .zcode/rules/deployment.md.
+# Deployment:
+#   Production runs on a personal host behind NAT (no public SSH ingress).
+#   The host pulls published `sha-<commit>` images via the daily systemd timer
+#   (`deploy/updater/host-auto-updater.timer` -> `host_updater.py`) or manual
+#   `deploy.sh` invocation. The legacy cloud SSH deploy job was removed after
+#   retiring the Baidu cloud host.
+#
+# GHCR login uses the built-in GITHUB_TOKEN (packages: write) — no extra
+# secret. New GHCR packages are created PRIVATE by default even though the
+# repo is public: after the first push, flip them to public in package
+# settings (anonymous pulls then work) or `docker login ghcr.io` once on
+# the production host with a read:packages PAT; see .zcode/rules/deployment.md.
 #
 # Failure notifications rely on GitHub's built-in email to the repo owner
 # (no extra notify step needed).
@@ -38,8 +31,6 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
-  # Manual deploy: test + build run, then the deploy job (below) runs only
-  # for this trigger — pushes no longer auto-deploy anywhere.
   workflow_dispatch:
 
 # Cancel a superseded run on the same ref so a rapid sequence of pushes
@@ -132,46 +123,18 @@ jobs:
           cache-from: type=gha,scope=admin
           cache-to: type=gha,mode=max,scope=admin
 
-  deploy:
-    name: Deploy to legacy host (manual)
-    needs: [test, build]
-    # Manual-only since the 2026-09 WSL migration (production = local WSL2
-    # host behind NAT; routine deploys run deploy.sh there directly). PRs and
-    # pushes run `test` + `build` only — a deploy requires explicitly
-    # dispatching the workflow from the Actions tab on master.
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Configure SSH
-        env:
-          SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
-          SSH_HOST: ${{ secrets.SERVER_HOST }}
-          SSH_USER: ${{ secrets.SERVER_USER }}
+      - name: Publish summary
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          # Pin the host key so the first connection is non-interactive and
-          # free of host-key warnings.
-          ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          {
+            echo "### Published GHCR images"
+            echo ""
+            echo "- \`${MCP_IMAGE}:sha-${GITHUB_SHA}\` (and \`:master\`)"
+            echo "- \`${ADMIN_IMAGE}:sha-${GITHUB_SHA}\` (and \`:master\`)"
+            echo ""
+            echo "Personal host pulls automatically on the daily \`host-auto-updater.timer\`, or run immediately:"
+            echo '```bash'
+            echo "IMAGE_TAG=sha-${GITHUB_SHA} bash /home/deployer/knowledge/repo/deploy.sh"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Deploy via deploy.sh
-        env:
-          SSH_HOST: ${{ secrets.SERVER_HOST }}
-          SSH_USER: ${{ secrets.SERVER_USER }}
-        run: |
-          # Sync the repo BEFORE invoking deploy.sh. deploy.sh pulls the repo
-          # as its own step 1, but a push that changes deploy.sh itself would
-          # run the stale script: bash has already buffered the old body by
-          # the time the in-script `git pull` rewrites the file (observed on
-          # the first pull-only deploy, which silently ran the old build
-          # path). Syncing here guarantees the new script body executes;
-          # deploy.sh keeps its own sync as a no-op for manual runs.
-          #
-          # deploy.sh runs `set -euo pipefail`, so any failed step (pull
-          # error, unhealthy container) propagates a non-zero exit code back
-          # here and fails the job. IMAGE_TAG pins the exact images built by
-          # the `build` job — the server never builds.
-          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "$SSH_USER@$SSH_HOST" \
-            "cd /home/deployer/knowledge/repo && git fetch origin master && git reset --hard origin/master && git clean -fd && IMAGE_TAG=sha-${GITHUB_SHA} bash deploy.sh"

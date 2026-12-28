@@ -1,52 +1,53 @@
-# 本地开发与远程部署
+# 本地开发与主机部署
 
-> 本项目采用"本地开发 + git push + CI 构建镜像（GHCR）+ 远程 pull-only 部署"的工作流。
+> 本项目采用「本地开发 + git push + CI 构建镜像（GHCR）+ 个人主机定时/手动 pull-only 部署」的工作流。原百度云服务器已停用，CI 不再通过 SSH 推部署。
 
 ## 环境概览
 
 | 角色 | 访问方式 |
 |------|---------|
-| 远程服务器 | `ssh baidu`（用户 `deployer`，项目根 `/home/deployer/knowledge/`） |
-| 仓库（远程） | `/home/deployer/knowledge/repo/`，跟踪 GitHub master |
-| 环境变量（远程） | `/home/deployer/knowledge/.env`（API keys、NEO4J_URI、NEO4J_PASSWORD 等） |
-| 数据目录（远程） | `/home/deployer/knowledge/data/`（host volume 挂载到容器 `/app/data/`） |
-| MCP 端点 | `https://kg.yiyiyiwufeng.cn/mcp`（Streamable HTTP） |
-| 公网入口 | 当前公网流量全部经 Cloudflare Named Tunnel：`kg.yiyiyiwufeng.cn` / `fin.yiyiyiwufeng.cn` → `caddy:80`，不依赖域名备案；`caddy` 的 80/443 端口映射保留为备案域名直连预留（备案通过前无实际流量）。入口层（Caddy + cloudflared）由独立 infra compose 管理（`/home/deployer/knowledge/infra/`），与应用发版解耦 |
+| 生产主机 | 个人主机（WSL2，NAT 后无公网 SSH；默认用户 `deployer`，项目根 `/home/deployer/knowledge/`） |
+| 仓库（主机） | `/home/deployer/knowledge/repo/`，跟踪 GitHub master |
+| 环境变量（主机） | `/home/deployer/knowledge/.env`（API keys、NEO4J_URI、NEO4J_PASSWORD、IMAGE_TAG 等） |
+| 数据目录（主机） | `/home/deployer/knowledge/data/`（host volume 挂载到容器 `/app/data/`） |
+| 通用更新器 | `deploy/updater/host_updater.py` + `host-auto-updater.timer`（每日 03:30 统一巡检更新 `fin-trace` 与 `news`） |
+| MCP 端点 | `https://kg.yiyiyiwufeng.cn/mcp`（或同机 Docker 内网 `http://knowledge-mcp:8000/mcp`） |
 
 ## 部署流程
 
-master push 后全自动（`.github/workflows/ci.yml` 三段式）：
+master push 后 CI 只构建与推送镜像（`.github/workflows/ci.yml` 两段式），个人主机定时拉取生效：
 
 ```
 push master → CI test（pytest + pyright）
             → CI build：构建镜像推 GHCR（PR 只构建不推送）
                ghcr.io/yiwufen/news-mcp:{sha-<commit>, master}
                ghcr.io/yiwufen/news-admin:{sha-<commit>, master}
-            → CI deploy：SSH 先把服务器仓库同步到该 commit（避免 bash 执行到
-               半更新状态的旧 deploy.sh），再执行 deploy.sh（pull-only，服务器不构建）
+            → 个人主机每日 03:30 由 host-auto-updater.timer 运行 host_updater.py：
+               检查 origin/master 最新 SHA → 探测两个镜像均已在 GHCR 就绪 → 执行 deploy.sh
 ```
 
-`deploy.sh` 自动完成：pull 代码（compose 配置）→ `docker compose pull`（拉 CI 构建的镜像）→
-`up -d --no-build` → 健康检查 → 清理旧镜像（Caddy/cloudflared 属于 infra compose，应用发版
-不重启代理）。部署镜像由 `IMAGE_TAG` 精确锁定（CI 传
-`sha-<commit>`，回退链：CI 传入 > 服务器 `.env` 持久值 > `master`），并把该 tag 持久化到
-服务器 `.env`，保证 ingestion/fetch 等 systemd 单元里的 `docker compose run` 与在线服务用同一镜像。
+`deploy.sh` 自动完成：pull 代码（compose 配置）→ `docker compose pull`（带失败重试，拉 CI 构建的镜像）→ 拉取成功后持久化 `IMAGE_TAG` 到 `.env` → `up -d --no-build` → 健康检查 → 清理旧镜像。持久化 `IMAGE_TAG` 可保证 ingestion/fetch 等 systemd 单元里的 `docker compose run` 与在线服务使用同一镜像。
 
-手动部署 / 回滚：
+手动立即部署 / 回滚（在个人主机本地执行）：
 
 ```bash
-# 手动部署当前 master 浮动 tag（或复用 .env 持久 tag）
-ssh baidu "bash /home/deployer/knowledge/repo/deploy.sh"
+# 立即通过通用更新器检查并部署 news
+python3 /home/deployer/knowledge/repo/deploy/updater/host_updater.py \
+  --config /home/deployer/ops/updater-apps.json \
+  --app news
 
-# 回滚到某个历史 commit（tag 由 CI 按相同规则推送过）
-ssh baidu "IMAGE_TAG=sha-<旧commit完整sha> bash /home/deployer/knowledge/repo/deploy.sh"
+# 或直接运行 deploy.sh（复用 .env 持久 tag 或部署当前 master）
+bash /home/deployer/knowledge/repo/deploy.sh
+
+# 紧急回滚到某个历史 commit（先建 .deploy-hold 防止次日定时升级回去）
+touch /home/deployer/knowledge/repo/.deploy-hold
+IMAGE_TAG=sha-<旧commit完整sha> bash /home/deployer/knowledge/repo/deploy.sh
 ```
 
 > **一次性准备**：仓库是 public，但 GHCR 包首次推送时默认创建为 private，首次部署前二选一：
 > ① GitHub → Packages → `news-mcp` / `news-admin` → Settings → 改为 public（镜像内容与公开源码
-> 一致，之后服务器匿名可拉）；② 保持 private，在服务器以 `deployer` 执行一次
-> `docker login ghcr.io`（PAT 勾选 `read:packages`）。若 ghcr.io 拉取不通，需给 docker daemon
-> 配代理（systemd drop-in）——`deploy.sh` 内的 shell 级代理变量对 `docker compose pull` 无效。
+> 一致，之后主机匿名可拉）；② 保持 private，在主机执行一次 `docker login ghcr.io`（PAT 勾选 `read:packages`）。
+> 若 ghcr.io 拉取不通，需给 docker daemon 配代理（systemd drop-in）——`deploy.sh` 内的 shell 级代理变量对 `docker compose pull` 无效。
 
 ## 远程服务架构
 

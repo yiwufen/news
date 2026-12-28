@@ -1,0 +1,53 @@
+{
+  "lock_file": "/tmp/host-auto-updater.lock",
+  "registry": "ghcr.io",
+  "registry_timeout_seconds": 30,
+  "registry_retries": 3,
+  "apps": [
+    {
+      "name": "fin-trace",
+      "enabled": true,
+      "strategy": "semver-tag",
+      "repo_dir": "/home/deployer/fin-trace",
+      "env_file": "/home/deployer/fin-trace/.env",
+      "branch": "main",
+      "tag_prefix": "v",
+      "require_clean_worktree": true,
+      "images": [
+        "yiwufen/fin-trace"
+      ],
+      "deploy_cmd": [
+        "bash",
+        "scripts/deploy.sh",
+        "--tag",
+        "{tag}",
+        "--digest",
+        "{digest}"
+      ],
+      "deploy_timeout_seconds": 2400
+    },
+    {
+      "name": "news",
+      "enabled": true,
+      "strategy": "branch-sha",
+      "repo_dir": "/home/deployer/knowledge/repo",
+      "env_file": "/home/deployer/knowledge/.env",
+      "branch": "master",
+      "tag_prefix": "sha-",
+      "require_clean_worktree": false,
+      "reset_hard_before_deploy": true,
+      "images": [
+        "yiwufen/news-mcp",
+        "yiwufen/news-admin"
+      ],
+      "deploy_cmd": [
+        "bash",
+        "deploy.sh"
+      ],
+      "deploy_env": {
+        "IMAGE_TAG": "{tag}"
+      },
+      "deploy_timeout_seconds": 1800
+    }
+  ]
+}
