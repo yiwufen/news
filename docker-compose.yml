@@ -1,6 +1,13 @@
-# Application stack only. The ingress layer (Caddy + Cloudflare Tunnel)
-# lives in the standalone infra compose project (deploy/infra/) so app
-# deploys never restart the shared proxy; see that file for setup.
+# Application stack only. The ingress layer (edge-caddy + edge-cloudflared)
+# lives in the standalone edge/infra compose project (deploy/infra/) on
+# `edge-net`, decoupled from app deploys so releases never restart the proxy.
+#
+# Network isolation:
+#   - knowledge-net (private): neo4j + mcp + admin (+ offline ingestion/fetch)
+#   - edge-net (shared ingress): mcp + admin + edge-caddy + edge-cloudflared
+#     + external apps (fin-trace, dsh-orchestra-web, ...).
+#   Neo4j stays ONLY on knowledge-net so external apps/ingress cannot reach it,
+#   while fin-trace can call http://knowledge-mcp:8000/mcp directly over edge-net.
 services:
   # ====================================================================
   # MCP Server — stateless Streamable HTTP API
@@ -13,11 +20,12 @@ services:
     build: .
     container_name: knowledge-mcp
     restart: unless-stopped
-    env_file: /home/deployer/knowledge/.env
+    env_file: ${KNOWLEDGE_DIR:-/home/deployer/knowledge}/.env
     volumes:
-      - /home/deployer/knowledge/data:/app/data
+      - ${KNOWLEDGE_DIR:-/home/deployer/knowledge}/data:/app/data
     networks:
       - knowledge-net
+      - edge-net
     depends_on:
       neo4j:
         condition: service_healthy
@@ -41,15 +49,16 @@ services:
       dockerfile: Dockerfile.admin
     container_name: knowledge-admin
     restart: unless-stopped
-    env_file: /home/deployer/knowledge/.env
+    env_file: ${KNOWLEDGE_DIR:-/home/deployer/knowledge}/.env
     environment:
       - ADMIN_TOKEN=${ADMIN_TOKEN:-}
       - JWT_SECRET=${JWT_SECRET:-}
     volumes:
-      - /home/deployer/knowledge/data:/app/data
+      - ${KNOWLEDGE_DIR:-/home/deployer/knowledge}/data:/app/data
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - knowledge-net
+      - edge-net
     depends_on:
       - mcp
     healthcheck:
@@ -60,7 +69,7 @@ services:
       start_period: 10s
 
   # ====================================================================
-  # Neo4j — graph database (internal network only, no public ports)
+  # Neo4j — graph database (private knowledge-net ONLY; never on edge-net)
   # ====================================================================
   neo4j:
     image: neo4j:5-community
@@ -89,14 +98,17 @@ services:
       start_period: 30s
 
 # ====================================================================
-# Networks — fixed-name external bridge shared with the infra compose
-# (Caddy/Cloudflare) and fin-trace. Create once per host:
-#   docker network create knowledge-net
+# Networks — create once per host:
+#   docker network create knowledge-net   # private news internal net
+#   docker network create edge-net        # shared ingress net (Caddy/CF/apps)
 # ====================================================================
 networks:
   knowledge-net:
     external: true
     name: knowledge-net
+  edge-net:
+    external: true
+    name: edge-net
 
 # ====================================================================
 # Volumes

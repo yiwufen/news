@@ -69,6 +69,7 @@ REQUESTED_TAG="${IMAGE_TAG:-}"
 set -a
 source "${ENV_FILE}"
 set +a
+export KNOWLEDGE_DIR="${KNOWLEDGE_DIR:-$(dirname "${ENV_FILE}")}"
 export DOMAIN
 IMAGE_TAG="${REQUESTED_TAG:-${IMAGE_TAG:-master}}"
 export IMAGE_TAG

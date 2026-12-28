@@ -428,3 +428,24 @@ def test_apps_example_json_is_valid_config() -> None:
     assert names == ["fin-trace", "news"]
     assert cfg.apps[0].strategy == "semver-tag"
     assert cfg.apps[1].strategy == "branch-sha"
+
+
+def test_edge_net_isolation_contract() -> None:
+    app_compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    infra_compose = (REPO_ROOT / "deploy" / "infra" / "docker-compose.yml").read_text(encoding="utf-8")
+
+    # App compose: mcp and admin join both knowledge-net and edge-net; neo4j stays private on knowledge-net
+    neo4j_block = app_compose.split("\n  neo4j:\n", 1)[1].split("\nnetworks:\n", 1)[0]
+    neo4j_lines = [line.strip() for line in neo4j_block.splitlines() if not line.lstrip().startswith("#")]
+    assert "- knowledge-net" in neo4j_lines
+    assert "- edge-net" not in neo4j_lines
+    assert "edge-net:\n    external: true" in app_compose
+
+    # Infra compose: edge-caddy & edge-cloudflared only on edge-net, never knowledge-net,
+    # keeping knowledge-caddy alias for zero-downtime Cloudflare Tunnel migration
+    assert "container_name: edge-caddy" in infra_compose
+    assert "container_name: edge-cloudflared" in infra_compose
+    assert "knowledge-caddy" in infra_compose  # alias for smooth tunnel cutover
+    assert "\n  knowledge-net:" not in infra_compose
+    assert "\n  edge-net:\n    external: true" in infra_compose
+

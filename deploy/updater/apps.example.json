@@ -8,8 +8,8 @@
       "name": "fin-trace",
       "enabled": true,
       "strategy": "semver-tag",
-      "repo_dir": "/home/deployer/fin-trace",
-      "env_file": "/home/deployer/fin-trace/.env",
+      "repo_dir": "/home/ywf/fin-trace",
+      "env_file": "/home/ywf/fin-trace/.env",
       "branch": "main",
       "tag_prefix": "v",
       "require_clean_worktree": true,
@@ -30,8 +30,8 @@
       "name": "news",
       "enabled": true,
       "strategy": "branch-sha",
-      "repo_dir": "/home/deployer/knowledge/repo",
-      "env_file": "/home/deployer/knowledge/.env",
+      "repo_dir": "/home/ywf/knowledge/repo",
+      "env_file": "/home/ywf/knowledge/.env",
       "branch": "master",
       "tag_prefix": "sha-",
       "require_clean_worktree": false,
@@ -45,7 +45,10 @@
         "deploy.sh"
       ],
       "deploy_env": {
-        "IMAGE_TAG": "{tag}"
+        "IMAGE_TAG": "{tag}",
+        "REPO_DIR": "/home/ywf/knowledge/repo",
+        "ENV_FILE": "/home/ywf/knowledge/.env",
+        "DATA_DIR": "/home/ywf/knowledge/data"
       },
       "deploy_timeout_seconds": 1800
     }

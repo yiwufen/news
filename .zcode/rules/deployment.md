@@ -6,12 +6,13 @@
 
 | 角色 | 访问方式 |
 |------|---------|
-| 生产主机 | 个人主机（WSL2，NAT 后无公网 SSH；默认用户 `deployer`，项目根 `/home/deployer/knowledge/`） |
-| 仓库（主机） | `/home/deployer/knowledge/repo/`，跟踪 GitHub master |
-| 环境变量（主机） | `/home/deployer/knowledge/.env`（API keys、NEO4J_URI、NEO4J_PASSWORD、IMAGE_TAG 等） |
-| 数据目录（主机） | `/home/deployer/knowledge/data/`（host volume 挂载到容器 `/app/data/`） |
+| 生产主机 | 个人主机（WSL2，NAT 后无公网 SSH；用户 `ywf`，项目根 `/home/ywf/knowledge/`） |
+| 仓库（主机） | `/home/ywf/knowledge/repo/`，跟踪 GitHub master |
+| 环境变量（主机） | `/home/ywf/knowledge/.env`（API keys、NEO4J_URI、NEO4J_PASSWORD、IMAGE_TAG 等；可设 `KNOWLEDGE_DIR=/home/ywf/knowledge`） |
+| 数据目录（主机） | `/home/ywf/knowledge/data/`（host volume 挂载到容器 `/app/data/`） |
+| 入口层 | 独立 `edge` compose（推荐 `/home/ywf/edge/`，容器 `edge-caddy` / `edge-cloudflared`，仅挂 `edge-net`） |
 | 通用更新器 | `deploy/updater/host_updater.py` + `host-auto-updater.timer`（每日 03:30 统一巡检更新 `fin-trace` 与 `news`） |
-| MCP 端点 | `https://kg.yiyiyiwufeng.cn/mcp`（或同机 Docker 内网 `http://knowledge-mcp:8000/mcp`） |
+| MCP 端点 | `https://kg.yiyiyiwufeng.cn/mcp`（或同机 `edge-net` 内网 `http://knowledge-mcp:8000/mcp`） |
 
 ## 部署流程
 
@@ -32,16 +33,18 @@ push master → CI test（pytest + pyright）
 
 ```bash
 # 立即通过通用更新器检查并部署 news
-python3 /home/deployer/knowledge/repo/deploy/updater/host_updater.py \
-  --config /home/deployer/ops/updater-apps.json \
+python3 /home/ywf/knowledge/repo/deploy/updater/host_updater.py \
+  --config /home/ywf/ops/updater-apps.json \
   --app news
 
 # 或直接运行 deploy.sh（复用 .env 持久 tag 或部署当前 master）
-bash /home/deployer/knowledge/repo/deploy.sh
+REPO_DIR=/home/ywf/knowledge/repo ENV_FILE=/home/ywf/knowledge/.env DATA_DIR=/home/ywf/knowledge/data \
+  bash /home/ywf/knowledge/repo/deploy.sh
 
 # 紧急回滚到某个历史 commit（先建 .deploy-hold 防止次日定时升级回去）
-touch /home/deployer/knowledge/repo/.deploy-hold
-IMAGE_TAG=sha-<旧commit完整sha> bash /home/deployer/knowledge/repo/deploy.sh
+touch /home/ywf/knowledge/repo/.deploy-hold
+IMAGE_TAG=sha-<旧commit完整sha> REPO_DIR=/home/ywf/knowledge/repo ENV_FILE=/home/ywf/knowledge/.env DATA_DIR=/home/ywf/knowledge/data \
+  bash /home/ywf/knowledge/repo/deploy.sh
 ```
 
 > **一次性准备**：仓库是 public，但 GHCR 包首次推送时默认创建为 private，首次部署前二选一：
@@ -49,24 +52,29 @@ IMAGE_TAG=sha-<旧commit完整sha> bash /home/deployer/knowledge/repo/deploy.sh
 > 一致，之后主机匿名可拉）；② 保持 private，在主机执行一次 `docker login ghcr.io`（PAT 勾选 `read:packages`）。
 > 若 ghcr.io 拉取不通，需给 docker daemon 配代理（systemd drop-in）——`deploy.sh` 内的 shell 级代理变量对 `docker compose pull` 无效。
 
-## 远程服务架构
+## 主机服务与双网隔离架构
 
-两个独立 compose 项目 + 1 个 systemd 服务，共享固定名外部网络 `knowledge-net`：
+采用 **`edge-net`（共享入口网络）+ `knowledge-net`（`news` 内部数据网络）**双网隔离：
 
-**应用层**（`/home/deployer/knowledge/repo/docker-compose.yml`，由 deploy.sh/CI 管理）：
+**应用层**（`/home/ywf/knowledge/repo/docker-compose.yml`，由 deploy.sh/更新器管理）：
 
-| 组件 | 容器 | 说明 |
-|------|------|------|
-| MCP Server | `knowledge-mcp` | Streamable HTTP，内部 8000，依赖 Neo4j |
-| Admin | `knowledge-admin` | FastAPI 管理后台（`/admin`、`/api/v1`），内部 8001 |
-| Neo4j | `knowledge-neo4j` | 图数据库，仅 Docker 内网，不对外暴露端口 |
+| 组件 | 容器 | 接入网络 | 说明 |
+|------|------|---------|------|
+| MCP Server | `knowledge-mcp` | `knowledge-net` + `edge-net` | Streamable HTTP，内部 8000；通过 `knowledge-net` 访问 Neo4j，通过 `edge-net` 对 Caddy 与 `fin-trace` 提供服务 |
+| Admin | `knowledge-admin` | `knowledge-net` + `edge-net` | FastAPI 管理后台（`/admin`、`/api/v1`），内部 8001 |
+| Neo4j | `knowledge-neo4j` | **仅 `knowledge-net`** | 图数据库，与外围应用及入口层网络隔离，不对外暴露端口 |
 
-**基础设施层**（`/home/deployer/knowledge/infra/`，独立 compose 项目，应用发版不触碰）：
+**入口层**（`~/edge/`，模板见 `deploy/infra/`，独立 compose 项目，应用发版不触碰）：
 
-| 组件 | 容器 | 说明 |
-|------|------|------|
-| Caddy | `knowledge-caddy` | 反向代理；映射 80/443（备案域名直连预留），当前流量经 Cloudflare Tunnel 回源 `caddy:80` |
-| Cloudflared | `knowledge-cloudflared` | Cloudflare Tunnel 出口连接器，仅出站连接 |
+| 组件 | 容器 | 接入网络 | 说明 |
+|------|------|---------|------|
+| Caddy | `edge-caddy` | **仅 `edge-net`** | 反向代理，端口只绑 `127.0.0.1:80`，网络别名保留 `edge-caddy`/`caddy`/`knowledge-caddy` |
+| Cloudflared | `edge-cloudflared` | **仅 `edge-net`** | Cloudflare Tunnel 出口连接器，仅出站连接，回源 `edge-caddy:80` |
+
+**外围独立应用**（均**仅挂 `edge-net`**，不触达 `knowledge-neo4j`）：
+
+- `fin-trace`（`~/fin-trace`，反代 `fin.yiyiyiwufeng.cn → fin-trace:3001`，可通过 `edge-net` 直连 `http://knowledge-mcp:8000/mcp`）
+- `dsh-orchestra-web`（反代 `dsh.yiyiyiwufeng.cn`）
 
 **systemd**：
 
@@ -74,27 +82,25 @@ IMAGE_TAG=sha-<旧commit完整sha> bash /home/deployer/knowledge/repo/deploy.sh
 |------|------|
 | `knowledge-ingestion.service` | 持续离线处理（爬取 + 知识化 + 图同步） |
 | `knowledge-fetch.service` | 持续 EastMoney 抓取 |
+| `host-auto-updater.timer` | 每日 03:30 统一巡检并拉取更新 `fin-trace` 与 `news` |
 
-> `fin.yiyiyiwufeng.cn` 经 Caddy 反代到 `fin-trace:3001`；`fin-trace` 是独立部署的外部服务
-> （`/home/deployer/fin-trace`，自己的 compose 项目），挂在外部网络 `knowledge-net` 上。
-
-### infra 层运维
+### 入口层运维
 
 ```bash
-# Caddyfile 变更（编辑 /home/deployer/knowledge/infra/Caddyfile 后）
-ssh baidu "docker restart knowledge-caddy"
+# Caddyfile 变更（编辑 ~/edge/Caddyfile 后）
+docker restart edge-caddy
 
-# infra compose 本身的变更（如增删服务）
-ssh baidu "cd /home/deployer/knowledge/infra && docker compose --env-file /home/deployer/knowledge/.env up -d"
+# edge compose 本身的变更（如增删服务）
+cd ~/edge && docker compose --env-file ~/knowledge/.env up -d
 ```
 
 ### Docker 网络
 
-所有容器挂在**固定名外部网络** `knowledge-net`（无 compose 项目前缀，需手动创建：
-`docker network create knowledge-net`）。跨 compose 项目解析一律用**容器名**：
-- MCP → Neo4j：`bolt://neo4j:7687`（同项目服务名，**不是** `localhost`）
-- Caddy → 应用：`knowledge-mcp:8000` / `knowledge-admin:8001`、外部服务 `fin-trace:3001`
-- Cloudflared → Caddy：`caddy:80`（ingress 规则远管在 Cloudflare 面板）
+两个固定名外部网络（需在主机创建一次：`docker network create knowledge-net && docker network create edge-net`）。跨 compose 项目解析一律用**容器名**：
+- MCP → Neo4j：`bolt://neo4j:7687`（走 `knowledge-net`，**不是** `localhost`）
+- `edge-caddy` → 各应用：`knowledge-mcp:8000` / `knowledge-admin:8001` / `fin-trace:3001` / `dsh-orchestra-web`（走 `edge-net`）
+- `fin-trace` → MCP：`http://knowledge-mcp:8000/mcp`（走 `edge-net` 同机直连，无需绕公网/Cloudflare）
+- `edge-cloudflared` → Caddy：`edge-caddy:80`（同时保留 `knowledge-caddy` 别名平滑兼容旧面板规则）
 
 ### systemd 服务
 

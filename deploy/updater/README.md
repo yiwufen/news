@@ -18,19 +18,19 @@
 
 ```bash
 # 1. 复制配置模板到主机持久化目录（不入 git，按实际用户名/路径修改）
-mkdir -p /home/deployer/ops
-cp /home/deployer/knowledge/repo/deploy/updater/apps.example.json /home/deployer/ops/updater-apps.json
-# 若个人主机不是 deployer 用户，修改 updater-apps.json 中的 repo_dir / env_file，
+mkdir -p /home/ywf/ops
+cp /home/ywf/knowledge/repo/deploy/updater/apps.example.json /home/ywf/ops/updater-apps.json
+# 若个人主机不是 ywf 用户，修改 updater-apps.json 中的路径，
 # 以及 host-auto-updater.service 中的 User/Group 与脚本路径
 
 # 2. 先 dry-run 验证配置与 GHCR 连通性
-python3 /home/deployer/knowledge/repo/deploy/updater/host_updater.py \
-  --config /home/deployer/ops/updater-apps.json \
+python3 /home/ywf/knowledge/repo/deploy/updater/host_updater.py \
+  --config /home/ywf/ops/updater-apps.json \
   --dry-run
 
 # 3. 安装并启用每日定时任务（默认每天 03:30 ± 10 分钟执行）
-sudo cp /home/deployer/knowledge/repo/deploy/updater/host-auto-updater.service /etc/systemd/system/
-sudo cp /home/deployer/knowledge/repo/deploy/updater/host-auto-updater.timer /etc/systemd/system/
+sudo cp /home/ywf/knowledge/repo/deploy/updater/host-auto-updater.service /etc/systemd/system/
+sudo cp /home/ywf/knowledge/repo/deploy/updater/host-auto-updater.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now host-auto-updater.timer
 ```
@@ -44,8 +44,8 @@ sudo systemctl enable --now host-auto-updater.timer
 sudo systemctl start host-auto-updater.service
 
 # 只手动检查/更新单个应用
-python3 /home/deployer/knowledge/repo/deploy/updater/host_updater.py \
-  --config /home/deployer/ops/updater-apps.json \
+python3 /home/ywf/knowledge/repo/deploy/updater/host_updater.py \
+  --config /home/ywf/ops/updater-apps.json \
   --app fin-trace
 
 # 查看定时计划与最近执行日志
@@ -53,12 +53,12 @@ systemctl list-timers host-auto-updater.timer
 journalctl -u host-auto-updater.service -n 100 --no-pager
 
 # 紧急回滚后临时冻结某个应用的自动更新（解除时 rm 即可）
-touch /home/deployer/fin-trace/.deploy-hold
+touch /home/ywf/fin-trace/.deploy-hold
 ```
 
 ## 接入新服务
 
-在 `/home/deployer/ops/updater-apps.json` 的 `apps` 数组中追加一项即可，无需改动更新器代码：
+在 `/home/ywf/ops/updater-apps.json` 的 `apps` 数组中追加一项即可，无需改动更新器代码：
 
 - 按语义化 tag 发布的项目：设置 `"strategy": "semver-tag"`，在 `deploy_cmd` 中使用 `{tag}` 与 `{digest}` 占位符。
 - 按主分支 commit 发布的项目：设置 `"strategy": "branch-sha"`，在 `deploy_env` 或 `deploy_cmd` 中使用 `{tag}` / `{sha}` / `{digest}` 占位符。
