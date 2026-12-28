@@ -1,14 +1,14 @@
-# Caddyfile — ingress for the knowledge stack + fin-trace.
+# Caddyfile — shared ingress for knowledge + fin-trace (+ dsh-orchestra-web).
 #
-# Lives in the infra compose project (deploy/infra/ on the server), decoupled
-# from app deploys. Upstreams use CONTAINER names (knowledge-mcp /
-# knowledge-admin / fin-trace) rather than compose service names, because
-# each target belongs to a different compose project sharing the external
-# `knowledge-net` network — container names resolve across all of them.
+# Lives in the standalone edge/infra compose project (deploy/infra/ -> ~/edge/),
+# attached ONLY to `edge-net` (never `knowledge-net`, keeping Neo4j isolated).
+# Upstreams use CONTAINER names (knowledge-mcp / knowledge-admin / fin-trace /
+# dsh-orchestra-web) because each target belongs to a different compose project
+# sharing the external `edge-net` network — container names resolve across all.
 #
-# Streamable HTTP (MCP 2024-11-05) uses chunked transfer encoding.
-# flush_interval -1 disables buffering so streaming responses reach
-# clients immediately.
+# Streamable HTTP (MCP 2024-11-05) and SSE use chunked transfer encoding.
+# flush_interval -1 disables buffering so streaming responses reach clients
+# immediately.
 
 # ------------------------------------------------------------------
 # Primary: kg.yiyiyiwufeng.cn via Cloudflare Tunnel (edge terminates
@@ -93,7 +93,7 @@ http://kg.yiyiyiwufeng.cn {
 
 # ------------------------------------------------------------------
 # fin-trace agent (Graph Explorer) — external service, own compose
-# project at /home/deployer/fin-trace, attached to knowledge-net.
+# project at ~/fin-trace, attached to edge-net (default INGRESS_NETWORK).
 # Cloudflare Tunnel origin (plain HTTP, edge terminates TLS).
 # ------------------------------------------------------------------
 http://fin.yiyiyiwufeng.cn {
@@ -101,3 +101,6 @@ http://fin.yiyiyiwufeng.cn {
         flush_interval -1
     }
 }
+
+# 迁移宿主机 ~/knowledge/infra/Caddyfile 到 ~/edge/Caddyfile 时，
+# 记得保留原有的 http://dsh.yiyiyiwufeng.cn -> dsh-orchestra-web 路由块。

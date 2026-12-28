@@ -1,0 +1,15 @@
+# host-auto-updater.timer
+# Triggers daily pull-only update check at 03:30 local time (+ up to 10m jitter),
+# staggered away from knowledge-ingestion.timer (00,04,08,12,16,20:13).
+
+[Unit]
+Description=Daily Host Pull-Only Auto Updater
+Requires=host-auto-updater.service
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target
