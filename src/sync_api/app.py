@@ -42,6 +42,10 @@ from src.sync_api.constants import (
     EVENTS_LIMIT_MAX,
     EVENTS_LIMIT_MIN,
     FEED_MAX_ENTITY_IDS,
+    FEEDBACK_LIMIT_DEFAULT,
+    FEEDBACK_LIMIT_MAX,
+    FEEDBACK_LIMIT_MIN,
+    FEEDBACK_OFFSET_MAX,
     RELATIONS_LIMIT_DEFAULT,
     RELATIONS_LIMIT_MAX,
     RELATIONS_LIMIT_MIN,
@@ -53,6 +57,7 @@ from src.sync_api.cursor import (
     parse_sync_time_bound,
 )
 from src.sync_api.errors import SyncAPIError
+from src.sync_api.feedback import SyncFeedbackRepository
 from src.sync_api.repository import (
     SyncEntitySearchRepository,
     SyncEventRepository,
@@ -63,6 +68,9 @@ from src.sync_api.schemas import (
     EntityRelationsResponse,
     EntitySearchResponse,
     EventsFeedResponse,
+    FeedbackCreateRequest,
+    FeedbackCreateResponse,
+    FeedbackListResponse,
     SyncEntitySummary,
     SyncErrorResponse,
 )
@@ -199,6 +207,7 @@ def _error_response(
 def create_sync_app(
     *,
     db_path: str = DEFAULT_DB_PATH,
+    feedback_db_path: str | None = None,
     bulkhead: BulkheadPool | None = None,
     epoch_reader: CorpusEpochReader | None = None,
     call_logger: MCPCallLogger | None = None,
@@ -206,16 +215,18 @@ def create_sync_app(
     event_repo: SyncEventRepository | None = None,
     relation_repo: SyncRelationRepository | None = None,
     entity_search_repo: SyncEntitySearchRepository | None = None,
+    feedback_repo: SyncFeedbackRepository | None = None,
     ensure_schema: bool = True,
 ) -> FastAPI:
     """Create the FastAPI sub-application mounted at ``/api/sync/v1``."""
 
     app = FastAPI(
         title="Knowledge Sync API",
-        version="1.2.0",
+        version="1.3.0",
         description=(
             "Deterministic incremental event stream, direct-edge sync plane, "
-            "and lightweight entity search for downstream consumers (e.g. fin-trace)."
+            "lightweight entity search, and downstream feedback ingestion "
+            "for consumers (e.g. fin-trace)."
         ),
         docs_url=None,
         redoc_url=None,
@@ -237,6 +248,15 @@ def create_sync_app(
         entity_search_repo
         if entity_search_repo is not None
         else SyncEntitySearchRepository(db_path=db_path, entity_repo=ev_repo.entity_repo)
+    )
+    fb_repo = (
+        feedback_repo
+        if feedback_repo is not None
+        else SyncFeedbackRepository(
+            db_path=db_path,
+            feedback_db_path=feedback_db_path,
+            ensure_schema=False,
+        )
     )
 
     @app.middleware("http")
@@ -646,6 +666,99 @@ def create_sync_app(
             limit=limit,
             has_more=has_more,
             corpus_version=corpus_version,
+        )
+
+    @app.post(
+        "/feedback",
+        status_code=201,
+        response_model=FeedbackCreateResponse,
+        responses={
+            400: {"model": SyncErrorResponse},
+            401: {"model": SyncErrorResponse},
+            404: {"model": SyncErrorResponse},
+            422: {"model": SyncErrorResponse},
+            429: {"model": SyncErrorResponse},
+            503: {"model": SyncErrorResponse},
+        },
+    )
+    async def submit_feedback(
+        request: Request,
+        payload: FeedbackCreateRequest,
+    ) -> Any:
+        caller_id = _extract_caller_id(request)
+
+        def _submit() -> FeedbackCreateResponse:
+            return fb_repo.submit_feedback(payload, caller_id=caller_id)
+
+        return await _run_tracked(
+            request,
+            tool_name="sync:feedback_submit",
+            entity_count=1 if payload.entity_id else 0,
+            fn=_submit,
+        )
+
+    @app.get(
+        "/feedback",
+        response_model=FeedbackListResponse,
+        responses={
+            400: {"model": SyncErrorResponse},
+            401: {"model": SyncErrorResponse},
+            422: {"model": SyncErrorResponse},
+            429: {"model": SyncErrorResponse},
+            503: {"model": SyncErrorResponse},
+        },
+    )
+    async def list_feedback(
+        request: Request,
+        status: str | None = Query(default=None),
+        label: str | None = Query(default=None),
+        ku_id: str | None = Query(default=None),
+        since: str | None = Query(default=None),
+        until: str | None = Query(default=None),
+        limit: int = Query(
+            default=FEEDBACK_LIMIT_DEFAULT,
+            ge=FEEDBACK_LIMIT_MIN,
+            le=FEEDBACK_LIMIT_MAX,
+        ),
+        offset: int = Query(
+            default=0,
+            ge=0,
+            le=FEEDBACK_OFFSET_MAX,
+        ),
+    ) -> Any:
+        caller_id = _extract_caller_id(request)
+        since_utc, until_utc = _parse_time_bounds(since, until)
+
+        def _query() -> tuple[list[Any], int, bool, dict[str, int]]:
+            return fb_repo.list_feedback(
+                caller_id=caller_id,
+                status=status.strip() if status else None,
+                label=label.strip() if label else None,
+                ku_id=ku_id.strip() if ku_id else None,
+                since=since_utc,
+                until=until_utc,
+                limit=limit,
+                offset=offset,
+            )
+
+        outcome = await _run_tracked(
+            request,
+            tool_name="sync:feedback_list",
+            entity_count=0,
+            fn=_query,
+        )
+        if isinstance(outcome, JSONResponse):
+            return outcome
+
+        items, total, has_more, summary_by_label = outcome
+        return FeedbackListResponse(
+            items=items,
+            count=len(items),
+            total=total,
+            limit=limit,
+            offset=offset,
+            has_more=has_more,
+            summary_by_label=summary_by_label,
         )
 
     return app

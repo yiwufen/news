@@ -20,8 +20,20 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent))
 
+from collectors.base import (
+    ArticleCollector,
+    CollectedArticle,
+    normalize_and_validate_url,
+)
 from collectors.config import EventType, SourceType
 from collectors.database import Database
+
+EASTMONEY_HOSTS = frozenset({
+    "finance.eastmoney.com",
+    "kuaixun.eastmoney.com",
+    "wap.eastmoney.com",
+    "data.eastmoney.com",
+})
 
 # 延迟初始化的日志器
 _logger: logging.Logger | None = None
@@ -65,11 +77,12 @@ USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Edge/120.0.0.0 Safari/537.36",
 ]
 
-class EastMoneyCrawler:
+class EastMoneyCrawler(ArticleCollector):
     """东方财富快讯爬虫"""
-    
+
+    name = "eastmoney"
     API_URL = "https://np-weblist.eastmoney.com/comm/web/getFastNewsList"
-    
+
     def __init__(self, db_path: str = "data/news.db"):
         self.db = Database(db_path)
         self.consecutive_errors = 0  # 连续错误计数器
@@ -140,38 +153,67 @@ class EastMoneyCrawler:
             
         return EventType.MARKET_VOLATILITY.name
 
+    def _item_to_collected_article(self, item: dict) -> CollectedArticle | None:
+        title = item.get("title", "")
+        summary = item.get("summary", "")
+        if item.get("code"):
+            doc_id = f"em_{item.get('code')}"
+        else:
+            content_hash = hashlib.md5((title + summary).encode("utf-8")).hexdigest()[:16]
+            doc_id = f"em_{content_hash}"
+        content = summary if summary else title
+        show_time = item.get("showTime", "")
+
+        if not title or not show_time:
+            return None
+
+        raw_url = item.get("url_w") or item.get("url")
+        valid_url = normalize_and_validate_url(
+            raw_url if isinstance(raw_url, str) else None,
+            allowed_hosts=EASTMONEY_HOSTS,
+            upgrade_http_hosts=EASTMONEY_HOSTS,
+        )
+        category_name = self._infer_category(title + " " + summary)
+        return CollectedArticle(
+            doc_id=doc_id,
+            title=title,
+            content=content,
+            publish_time=_cst_showtime_to_utc(show_time),
+            source_name="东方财富快讯",
+            source_type=SourceType.FINANCIAL_MEDIA.value,
+            credibility_tier=2,
+            category=category_name,
+            url=valid_url,
+            market=None,
+            tickers=[],
+            language="zh",
+            raw_tags=["快讯", "东方财富"],
+            raw_metadata={"code": item.get("code")} if item.get("code") else {},
+        )
+
+    def fetch_articles(self, limit: int = 100) -> list[CollectedArticle] | None:
+        """ArticleCollector interface adapter."""
+        news_list = self.fetch_news(page_size=limit)
+        if news_list is None:
+            self.last_error = "EastMoney fetch_news returned None"
+            return None
+        articles: list[CollectedArticle] = []
+        for item in news_list:
+            if not isinstance(item, dict):
+                continue
+            parsed = self._item_to_collected_article(item)
+            if parsed is not None:
+                articles.append(parsed)
+        return articles
+
     def process_and_save(self, news_list: list[dict]) -> int:
         """处理并保存数据到数据库"""
         articles = []
         for item in news_list:
-            # 数据清洗
-            title = item.get("title", "")
-            summary = item.get("summary", "")
-            if item.get('code'):
-                doc_id = f"em_{item.get('code')}"
-            else:
-                content_hash = hashlib.md5((title + summary).encode('utf-8')).hexdigest()[:16]
-                doc_id = f"em_{content_hash}"
-            content = summary if summary else title
-            show_time = item.get("showTime", "")
-            
-            if not title or not show_time:
-                continue
-                
-            category_name = self._infer_category(title + " " + summary)
-            
-            articles.append({
-                "doc_id": doc_id,
-                "title": title,
-                "content": content,
-                "publish_time": _cst_showtime_to_utc(show_time),
-                "source_name": "东方财富快讯",
-                "source_type": SourceType.FINANCIAL_MEDIA.value,
-                "credibility_tier": 2,
-                "category": category_name,
-                "raw_tags": ["快讯", "东方财富"],
-            })
-            
+            parsed = self._item_to_collected_article(item)
+            if parsed is not None:
+                articles.append(parsed.to_db_dict())
+
         if articles:
             inserted = self.db.insert_articles_batch(articles)
             _get_logger().info(f"Successfully inserted {inserted} out of {len(articles)} articles.")

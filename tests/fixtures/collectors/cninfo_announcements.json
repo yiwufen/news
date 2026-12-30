@@ -1,0 +1,69 @@
+{
+  "classifiedAnnouncements": null,
+  "totalSecurities": 0,
+  "totalAnnouncement": 5,
+  "totalRecordNum": 5,
+  "hasMore": false,
+  "announcements": [
+    {
+      "announcementId": "1220000001",
+      "secCode": "300750",
+      "secName": "宁德时代",
+      "orgId": "9900035161",
+      "announcementTitle": "<em>宁德时代</em>：2026年半年度业绩预告 &amp; 经营进展",
+      "announcementTime": 1798502400000,
+      "adjunctUrl": "finalpage/2026-12-29/1220000001.PDF",
+      "adjunctType": "PDF",
+      "adjunctSize": 452,
+      "columnId": "010201"
+    },
+    {
+      "announcementId": "1220000002",
+      "secCode": "600519",
+      "secName": "贵州茅台",
+      "orgId": "gssh0600519",
+      "announcementTitle": "贵州茅台关于2026年中期利润分配方案的公告",
+      "announcementTime": "2026-12-29 18:30:00",
+      "adjunctUrl": "http://static.cninfo.com.cn/finalpage/2026-12-29/1220000002.PDF",
+      "adjunctType": "PDF",
+      "adjunctSize": 318,
+      "columnId": "010202"
+    },
+    {
+      "announcementId": "1220000003",
+      "secCode": "000725,002594",
+      "secName": "京东方A",
+      "orgId": "gssz0000725",
+      "announcementTitle": "关于签署战略合作框架协议的公告",
+      "announcementTime": 1798513200000,
+      "adjunctUrl": "finalpage/2026-12-29/1220000003.PDF",
+      "adjunctType": "PDF",
+      "adjunctSize": 220,
+      "columnId": "010203"
+    },
+    {
+      "announcementId": "1220000004",
+      "secCode": "830799",
+      "secName": "艾融软件",
+      "orgId": "9900023100",
+      "announcementTitle": "关于收到北京证券交易所问询函的公告",
+      "announcementTime": 1798520400000,
+      "adjunctUrl": "finalpage/2026-12-29/1220000004.PDF",
+      "adjunctType": "PDF",
+      "adjunctSize": 180,
+      "columnId": "010204"
+    },
+    {
+      "announcementId": "1220000005",
+      "secCode": "600519",
+      "secName": "贵州茅台",
+      "orgId": "gssh0600519",
+      "announcementTitle": "贵州茅台2026年中期报告（英文版）",
+      "announcementTime": 1798524000000,
+      "adjunctUrl": "finalpage/2026-12-29/1220000005.PDF",
+      "adjunctType": "PDF",
+      "adjunctSize": 510,
+      "columnId": "010205"
+    }
+  ]
+}

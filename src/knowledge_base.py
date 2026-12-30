@@ -15,6 +15,7 @@ from typing import Any, Iterator, Literal, Sequence
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from collectors.database import Database
+from src.schemas.enums import EntityRoleValue, normalize_entity_role
 
 
 ConflictStatus = Literal["none", "possible", "confirmed"]
@@ -54,7 +55,7 @@ class EntityRef(BaseModel):
     entity_id: str | None = None
     mention: str
     entity_type: str | None = None
-    role: str | None = None
+    role: EntityRoleValue | None = None
     identifiers: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("mention")
@@ -64,6 +65,13 @@ class EntityRef(BaseModel):
         if not mention:
             raise ValueError("mention cannot be empty")
         return mention
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def normalize_role(cls, value: Any) -> EntityRoleValue | None:
+        if value is None:
+            return None
+        return normalize_entity_role(value).value  # type: ignore[return-value]
 
 
 class SourceRef(BaseModel):
@@ -296,6 +304,40 @@ def adapt_article_to_raw_document(article: dict) -> RawDocument:
     """Adapt a `news_articles` record into RawDocument."""
     published_at = ensure_datetime(article["publish_time"])
     ingested_at = ensure_datetime(article.get("created_at") or datetime.now(UTC))
+
+    raw_tickers = article.get("tickers")
+    if isinstance(raw_tickers, str):
+        try:
+            parsed_tickers = json.loads(raw_tickers)
+            tickers = [str(t).strip() for t in parsed_tickers if str(t).strip()] if isinstance(parsed_tickers, list) else []
+        except json.JSONDecodeError:
+            tickers = []
+    elif isinstance(raw_tickers, list):
+        tickers = [str(t).strip() for t in raw_tickers if str(t).strip()]
+    else:
+        tickers = []
+
+    raw_meta = article.get("raw_metadata")
+    if isinstance(raw_meta, str):
+        try:
+            parsed_meta = json.loads(raw_meta)
+            raw_metadata = parsed_meta if isinstance(parsed_meta, dict) else {}
+        except json.JSONDecodeError:
+            raw_metadata = {}
+    elif isinstance(raw_meta, dict):
+        raw_metadata = dict(raw_meta)
+    else:
+        raw_metadata = {}
+
+    raw_url = article.get("url")
+    url = raw_url.strip() if isinstance(raw_url, str) and raw_url.strip() else None
+
+    raw_market = article.get("market")
+    market = raw_market.strip() if isinstance(raw_market, str) and raw_market.strip() else None
+
+    raw_lang = article.get("language")
+    language = raw_lang.strip() if isinstance(raw_lang, str) and raw_lang.strip() else "zh"
+
     return RawDocument(
         doc_id=article["doc_id"],
         source_type=article.get("source_type") or "news",
@@ -303,12 +345,12 @@ def adapt_article_to_raw_document(article: dict) -> RawDocument:
         content=article["content"],
         source_name=article["source_name"],
         published_at=published_at,
-        url=None,
-        language="zh",
-        market=None,
-        tickers=[],
+        url=url,
+        language=language,
+        market=market,
+        tickers=tickers,
         authors=[],
-        raw_metadata={},
+        raw_metadata=raw_metadata,
         ingested_at=ingested_at,
     )
 

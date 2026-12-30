@@ -6,13 +6,18 @@ import json
 from pathlib import Path
 
 from src.graph.knowledge_retrieval import MAX_HOPS
+from src.knowledge_extractor import EXTRACTION_TOOL_SCHEMA
 from src.mcp_server import create_server
 from src.paths import PROJECT_ROOT
 from src.schemas.enums import (
+    CORE_ENTITY_ROLES,
     DIRECT_EDGE_TYPES,
     EDGE_NATURES,
     EDGE_ROLES,
     EDGE_SCOPES,
+    ENTITY_ROLES,
+    EXTRACTION_ENTITY_ROLES,
+    EntityRole,
     UnitType,
     _RELATION_TYPE_TO_DIRECT_EDGE,
 )
@@ -29,6 +34,15 @@ from src.sync_api import (
     EVENTS_LIMIT_MAX,
     EVENTS_LIMIT_MIN,
     FEED_MAX_ENTITY_IDS,
+    FEEDBACK_COMMENT_MAX_LEN,
+    FEEDBACK_CONTEXT_MAX_BYTES,
+    FEEDBACK_EXTERNAL_ID_MAX_LEN,
+    FEEDBACK_LABELS,
+    FEEDBACK_LIMIT_DEFAULT,
+    FEEDBACK_LIMIT_MAX,
+    FEEDBACK_LIMIT_MIN,
+    FEEDBACK_OFFSET_MAX,
+    FEEDBACK_STATUSES,
     RELATION_DIRECTIONS,
     RELATIONS_LIMIT_DEFAULT,
     RELATIONS_LIMIT_MAX,
@@ -110,6 +124,24 @@ def test_edge_enums_match_code_constants() -> None:
     assert contract["limits"]["query_max_length"] == 500
 
 
+def test_entity_roles_match_code_constants_and_extraction_schema() -> None:
+    contract = _load_contract()
+    assert contract["schema_version"] == "1.3.0"
+    assert tuple(contract["entity_roles"]) == ENTITY_ROLES
+    assert tuple(contract["entity_roles"]) == tuple(r.value for r in EntityRole)
+    assert len(contract["entity_roles"]) == 7
+    assert tuple(contract["core_entity_roles"]) == CORE_ENTITY_ROLES
+    assert len(contract["core_entity_roles"]) == 5
+    assert tuple(contract["extraction_entity_roles"]) == EXTRACTION_ENTITY_ROLES
+    assert "unknown" not in contract["extraction_entity_roles"]
+
+    ku_item_schema = EXTRACTION_TOOL_SCHEMA["input_schema"]["properties"]["knowledge_units"]["items"]
+    role_prop = ku_item_schema["$defs"]["EntityRef"]["properties"]["role"]
+    assert role_prop["enum"] == contract["extraction_entity_roles"]
+    assert "unknown" not in role_prop["enum"]
+    assert "role" in ku_item_schema["$defs"]["EntityRef"]["required"]
+
+
 def test_sync_api_contract_matches_constants() -> None:
     contract = _load_contract()
     sync = contract["sync_api"]
@@ -118,6 +150,8 @@ def test_sync_api_contract_matches_constants() -> None:
     assert sync["cursor_format"] == CURSOR_FORMAT
     assert tuple(sync["cursor_sort_order"]) == CURSOR_SORT_ORDER
     assert tuple(sync["relation_directions"]) == RELATION_DIRECTIONS
+    assert tuple(sync["feedback_labels"]) == FEEDBACK_LABELS
+    assert tuple(sync["feedback_statuses"]) == FEEDBACK_STATUSES
     assert tuple(sync["error_codes"]) == SYNC_ERROR_CODES
     assert sync["limits"] == {
         "events_limit_min": EVENTS_LIMIT_MIN,
@@ -132,6 +166,13 @@ def test_sync_api_contract_matches_constants() -> None:
         "entity_search_limit_max": ENTITY_SEARCH_LIMIT_MAX,
         "entity_search_offset_max": ENTITY_SEARCH_OFFSET_MAX,
         "entity_search_query_max_len": ENTITY_SEARCH_QUERY_MAX_LEN,
+        "feedback_limit_min": FEEDBACK_LIMIT_MIN,
+        "feedback_limit_default": FEEDBACK_LIMIT_DEFAULT,
+        "feedback_limit_max": FEEDBACK_LIMIT_MAX,
+        "feedback_offset_max": FEEDBACK_OFFSET_MAX,
+        "feedback_comment_max_len": FEEDBACK_COMMENT_MAX_LEN,
+        "feedback_context_max_bytes": FEEDBACK_CONTEXT_MAX_BYTES,
+        "feedback_external_id_max_len": FEEDBACK_EXTERNAL_ID_MAX_LEN,
     }
 
 
