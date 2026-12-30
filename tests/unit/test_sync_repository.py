@@ -181,6 +181,40 @@ def test_legacy_db_readonly_init_preserves_sha256(tmp_path: Path) -> None:
     assert stats2 == {"ingested_at_backfilled": 0, "entity_map_inserted": 0}
 
 
+def test_ensure_sync_schema_normalizes_existing_non_canonical_ingested_at(tmp_path: Path) -> None:
+    """Existing non-27-char ingested_at is normalized in place rather than overwritten by updated_at."""
+    db_path = tmp_path / "non_canonical.db"
+    repo = KnowledgeUnitRepository(str(db_path))
+    ku = _make_ku("ku_nc_1", entity_ids=["ent_a"])
+    repo.save_batch([ku], ingested_at=datetime(2026, 6, 1, 0, 0, 0, tzinfo=UTC))
+
+    # Simulate a legacy row with a non-canonical Z timestamp distinct from updated_at
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE knowledge_units
+            SET ingested_at = '2026-05-01T08:15:30Z',
+                updated_at = '2026-06-20 12:00:00'
+            WHERE ku_id = 'ku_nc_1'
+            """
+        )
+        conn.commit()
+
+    stats = repo.ensure_sync_schema()
+    assert stats["ingested_at_backfilled"] == 1
+    assert stats["entity_map_inserted"] == 1
+
+    with sqlite3.connect(db_path) as conn:
+        ingested = conn.execute(
+            "SELECT ingested_at FROM knowledge_units WHERE ku_id = 'ku_nc_1'"
+        ).fetchone()[0]
+        assert ingested == "2026-05-01T08:15:30.000000Z"
+        mapped = conn.execute(
+            "SELECT entity_id, ku_id, ingested_at FROM ku_entity_map WHERE ku_id = 'ku_nc_1'"
+        ).fetchall()
+        assert mapped == [("ent_a", "ku_nc_1", "2026-05-01T08:15:30.000000Z")]
+
+
 def test_save_batch_preserves_ingested_at_and_updates_entity_map_on_merge(tmp_path: Path) -> None:
     db_path = tmp_path / "news.db"
     ku_repo = KnowledgeUnitRepository(str(db_path))

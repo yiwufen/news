@@ -576,7 +576,7 @@ class KnowledgeUnitRepository(_SQLiteRepository):
 
     @staticmethod
     def _resolve_backfill_ingested_at(row: sqlite3.Row, fallback_now: str) -> str:
-        candidates: list[Any] = [row["updated_at"]]
+        candidates: list[Any] = [row["ingested_at"], row["updated_at"]]
         try:
             payload = json.loads(row["payload"])
             if isinstance(payload, dict):

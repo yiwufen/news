@@ -442,7 +442,7 @@ def create_sync_app(
                         f"got {len(parsed_ids)}"
                     ),
                 )
-            norm_entity_ids = parsed_ids if parsed_ids else None
+            norm_entity_ids = parsed_ids
 
         def _query() -> tuple[list[Any], bool, list[str], int]:
             items, has_more, unknown_ids = ev_repo.get_events_feed(

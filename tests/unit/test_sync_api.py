@@ -196,9 +196,13 @@ def test_sync_and_mcp_coexist_with_auth_and_metrics(tmp_path: Path) -> None:
     async def _run() -> None:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # 1. Missing token -> 401
+            # 1. Missing token -> 401 (conforms to SyncErrorResponse)
             r_unauth = await client.get("/api/sync/v1/entities/ent_catl/events")
             assert r_unauth.status_code == 401
+            unauth_body = r_unauth.json()
+            assert unauth_body["detail"] == "Unauthorized"
+            assert unauth_body["code"] == "UNAUTHORIZED"
+            assert unauth_body["retryable"] is False
 
             # 2. Valid token + spoofed X-Caller-Id ignored -> 200
             headers = {
@@ -230,6 +234,21 @@ def test_sync_and_mcp_coexist_with_auth_and_metrics(tmp_path: Path) -> None:
             assert [it["ku_id"] for it in feed_body["items"]] == ["ku_1", "ku_2", "ku_3"]
             assert feed_body["unknown_entity_ids"] == ["ent_ghost"]
 
+            # 3b. Explicit empty entity_ids does NOT fall back to global feed
+            for empty_param in ("", ",,,", " , "):
+                r_empty = await client.get(
+                    "/api/sync/v1/events/feed",
+                    params={"entity_ids": empty_param},
+                    headers=headers,
+                )
+                assert r_empty.status_code == 200
+                empty_body = r_empty.json()
+                assert empty_body["items"] == []
+                assert empty_body["count"] == 0
+                assert empty_body["has_more"] is False
+                assert empty_body["next_cursor"] is None
+                assert empty_body["unknown_entity_ids"] == []
+
             # 4. Relations endpoint
             r_rel = await client.get(
                 "/api/sync/v1/entities/ent_catl/relations",
@@ -251,6 +270,9 @@ def test_sync_and_mcp_coexist_with_auth_and_metrics(tmp_path: Path) -> None:
         ).fetchall()
     assert rows == [
         ("sync:entity_events", "fin-trace-sync", 1),
+        ("sync:events_feed", "fin-trace-sync", 1),
+        ("sync:events_feed", "fin-trace-sync", 1),
+        ("sync:events_feed", "fin-trace-sync", 1),
         ("sync:events_feed", "fin-trace-sync", 1),
         ("sync:entity_relations", "fin-trace-sync", 1),
     ]
@@ -355,6 +377,10 @@ def test_sync_rate_limit_isolation_and_lane_overload(tmp_path: Path) -> None:
             )
             assert r2.status_code == 429
             assert "retry-after" in r2.headers
+            rate_body = r2.json()
+            assert rate_body["code"] == "RATE_LIMITED"
+            assert rate_body["retryable"] is True
+            assert rate_body["caller_id"] == "sync-tenant"
 
             # Other tenant is unaffected
             r3 = await client.get(

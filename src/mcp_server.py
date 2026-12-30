@@ -102,7 +102,15 @@ class MCPApiKeyMiddleware:
             token = _parse_bearer_token(_get_header(scope, b"authorization"))
             ok, tenant = self._config.authenticate(token)
             if not ok:
-                await _send_json_response(send, 401, {"detail": "Unauthorized"})
+                await _send_json_response(
+                    send,
+                    401,
+                    {
+                        "detail": "Unauthorized",
+                        "code": "UNAUTHORIZED",
+                        "retryable": False,
+                    },
+                )
                 return
             if tenant is not None:
                 state = scope.setdefault("state", {})
@@ -166,6 +174,8 @@ class MCPRateLimitMiddleware:
                     429,
                     {
                         "detail": "Rate limit exceeded",
+                        "code": "RATE_LIMITED",
+                        "retryable": True,
                         "caller_id": caller_id,
                         "retry_after": round(retry_after, 2),
                     },
