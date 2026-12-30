@@ -1113,6 +1113,7 @@ class EntityResolver:
         avoiding redundant database loads between documents.
         """
         from src.entity_master import (
+            _strip_parent_legal_suffix,
             clean_stock_short_name,
             extract_stock_core_name,
             format_ticker_from_secid,
@@ -1134,6 +1135,7 @@ class EntityResolver:
         alias_index: dict[str, list[str]] = {}       # normalized_alias → [entity_id, ...]
         secid_index: dict[str, str] = {}             # secid → entity_id
         short_name_index: dict[str, list[str]] = {}  # normalized_short_name → [entity_id, ...]
+        legal_core_index: dict[str, list[str]] = {}  # legal-suffix-stripped canonical → [entity_id, ...]
 
         def _index_entity(ent: Entity) -> None:
             eid = ent.entity_id
@@ -1141,6 +1143,11 @@ class EntityResolver:
             norm_cache[eid] = nk
             if nk and eid not in name_index.get(nk, ()):
                 name_index.setdefault(nk, []).append(eid)
+            legal_core = normalize_entity_name(
+                _strip_parent_legal_suffix(clean_stock_short_name(ent.canonical_name))
+            )
+            if legal_core and eid not in legal_core_index.get(legal_core, ()):
+                legal_core_index.setdefault(legal_core, []).append(eid)
             if ent.secid:
                 secid_index[ent.secid] = eid
             if ent.short_name:
@@ -1195,10 +1202,15 @@ class EntityResolver:
                                 if k
                             ]
                             for pk in probe_keys:
-                                for eid in (
-                                    short_name_index.get(pk, [])
-                                    + name_index.get(pk, [])
-                                ):
+                                candidate_eids = list(
+                                    dict.fromkeys(
+                                        short_name_index.get(pk, [])
+                                        + name_index.get(pk, [])
+                                        + legal_core_index.get(pk, [])
+                                        + alias_index.get(pk, [])
+                                    )
+                                )
+                                for eid in candidate_eids:
                                     cand = entities_cache.get(eid)
                                     if cand is None or cand.secid is not None:
                                         continue
@@ -1404,7 +1416,18 @@ class EntityResolver:
                             )
                     if unit.ku_id not in matched.source_ku_ids:
                         matched.source_ku_ids.append(unit.ku_id)
-                    matched.identifiers.update(entity_ref.identifiers)
+                    # Protect master-managed identifier keys from dirty overwrites
+                    for k, v in entity_ref.identifiers.items():
+                        if not v:
+                            continue
+                        if matched.secid is not None and (
+                            k == "secid"
+                            or (k in ("ticker", "hk_secid") and k in matched.identifiers)
+                        ):
+                            continue
+                        matched.identifiers[k] = v
+                    if matched.secid is not None:
+                        matched.identifiers["secid"] = matched.secid
                     matched.updated_at = now
 
                 entity_ref.entity_id = matched.entity_id

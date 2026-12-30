@@ -468,3 +468,116 @@ class TestEntitySearchCompatibilityAndPerformance:
         latencies_ms.sort()
         p95 = latencies_ms[int(len(latencies_ms) * 0.95)]
         assert p95 < 100.0, f"Expected P95 < 100ms, got {p95:.2f}ms"
+
+
+class TestStage2ReviewFixes:
+    def test_like_wildcards_escaped(self, tmp_path: Path) -> None:
+        from src.admin.queries import paginated_entities
+
+        db = tmp_path / "news.db"
+        _seed_entities(db)
+        now = datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
+        repo = EntityRepository(str(db))
+        repo.save_batch(
+            [
+                Entity(
+                    entity_id="ent_pct",
+                    entity_type="Company",
+                    canonical_name="100%新能源科技",
+                    aliases=["100%新能源"],
+                    identifiers={},
+                    source_ku_ids=["ku_pct"],
+                    created_at=now,
+                    updated_at=now,
+                )
+            ]
+        )
+        app = _build_app(db)
+
+        # Bare SQL wildcards must NOT match unrelated entities
+        r_pct = _get(app, "/entities/search?q=%25")
+        assert r_pct.status_code == 200
+        assert [i["entity_id"] for i in r_pct.json()["items"]] == ["ent_pct"]
+
+        r_under = _get(app, "/entities/search?q=_")
+        assert r_under.status_code == 200
+        assert r_under.json()["count"] == 0
+
+        r_literal = _get(app, "/entities/search?q=100%25")
+        assert r_literal.status_code == 200
+        assert [i["entity_id"] for i in r_literal.json()["items"]] == ["ent_pct"]
+
+        # Admin paginated_entities also escapes LIKE wildcards
+        total_pct, rows_pct = paginated_entities(str(db), page=1, page_size=20, search="%")
+        assert total_pct == 1
+        assert rows_pct[0]["entity_id"] == "ent_pct"
+
+        total_under, _ = paginated_entities(str(db), page=1, page_size=20, search="_")
+        assert total_under == 0
+
+    def test_explicit_subsidiary_query_not_penalized(self, tmp_path: Path) -> None:
+        from src.entity_master import has_subsidiary_or_region_signal
+
+        assert has_subsidiary_or_region_signal("合肥京东方光电") is True
+        assert has_subsidiary_or_region_signal("特斯拉（上海）有限公司") is True
+        assert has_subsidiary_or_region_signal("京东方") is False
+        assert has_subsidiary_or_region_signal("特斯拉") is False
+
+        db = tmp_path / "news.db"
+        _seed_entities(db)
+        app = _build_app(db)
+
+        resp = _get(app, "/entities/search?q=合肥京东方光电")
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert len(items) >= 1
+        assert items[0]["entity_id"] == "ent_boe_sub"
+        # Without the -20 penalty, prefix/contains score for Company + 5 KUs stays >= 50
+        assert items[0]["score"] >= 50.0
+
+    def test_pagination_total_stable_across_offsets_when_pass1_large(
+        self, tmp_path: Path
+    ) -> None:
+        db = tmp_path / "paging.db"
+        repo = EntityRepository(str(db))
+        now = datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
+        entities: list[Entity] = []
+        # 85 entities matching Pass 1 via exact alias "测试集" (>= _PASS1_SUFFICIENT_THRESHOLD=80)
+        for i in range(85):
+            entities.append(
+                Entity(
+                    entity_id=f"ent_p1_{i:03d}",
+                    entity_type="Company",
+                    canonical_name=f"测试集成员{i}",
+                    aliases=["测试集"],
+                    identifiers={},
+                    source_ku_ids=[f"ku_{i}"],
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        # 5 extra entities that would ONLY match Pass 2 prefix/contains
+        for i in range(5):
+            entities.append(
+                Entity(
+                    entity_id=f"ent_p2_{i:03d}",
+                    entity_type="Company",
+                    canonical_name=f"测试集外延业务{i}",
+                    aliases=[],
+                    identifiers={},
+                    source_ku_ids=[],
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        repo.save_batch(entities)
+        search_repo = SyncEntitySearchRepository(db_path=str(db), entity_repo=repo)
+
+        page0, total0, has_more0 = search_repo.search_entities("测试集", limit=10, offset=0)
+        page1, total1, has_more1 = search_repo.search_entities("测试集", limit=10, offset=10)
+        assert total0 == total1 == 85
+        assert len(page0) == 10
+        assert len(page1) == 10
+        assert has_more0 is True
+        assert has_more1 is True
+        assert {i.entity_id for i in page0}.isdisjoint({i.entity_id for i in page1})

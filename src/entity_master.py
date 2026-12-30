@@ -330,6 +330,35 @@ def _strip_parent_legal_suffix(name: str) -> str:
     return current
 
 
+def has_subsidiary_or_region_signal(name: str) -> bool:
+    """Return True if *name* itself carries explicit region or subsidiary signals.
+
+    Used by entity search to avoid penalizing subsidiary candidates when the
+    user explicitly queries a subsidiary/branch name (e.g. "合肥京东方光电"
+    or "特斯拉（上海）有限公司").
+    """
+    cleaned = clean_stock_short_name(name)
+    if not cleaned:
+        return False
+
+    for match in _PAREN_CONTENT_RE.finditer(cleaned):
+        inside = match.group(1)
+        if inside:
+            for region in _REGION_NAMES:
+                if region in inside:
+                    return True
+
+    for kw in _SUBSIDIARY_KEYWORDS:
+        if kw in cleaned:
+            return True
+
+    for region in _REGION_NAMES:
+        if cleaned.startswith(region) and len(cleaned) >= len(region) + 2:
+            return True
+
+    return False
+
+
 def is_subsidiary_or_branch_name(
     name: str,
     master_core_name: str,

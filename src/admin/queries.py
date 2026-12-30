@@ -69,12 +69,15 @@ def paginated_entities(
         clauses: list[str] = []
         params: list[Any] = []
         if search:
+            escaped = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             if has_master_cols:
-                clauses.append("(canonical_name LIKE ? OR short_name LIKE ? OR secid LIKE ?)")
-                params.extend([f"%{search}%", f"%{search}%", f"%{search}%"])
+                clauses.append(
+                    "(canonical_name LIKE ? ESCAPE '\\' OR short_name LIKE ? ESCAPE '\\' OR secid LIKE ? ESCAPE '\\')"
+                )
+                params.extend([f"%{escaped}%", f"%{escaped}%", f"%{escaped}%"])
             else:
-                clauses.append("canonical_name LIKE ?")
-                params.append(f"%{search}%")
+                clauses.append("canonical_name LIKE ? ESCAPE '\\'")
+                params.append(f"%{escaped}%")
         if entity_type:
             clauses.append("entity_type = ?")
             params.append(entity_type)

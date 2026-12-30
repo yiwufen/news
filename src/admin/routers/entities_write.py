@@ -50,7 +50,12 @@ def edit_entity(
         entity = service.entity_edit(entity_id, body.model_dump(exclude_none=True))
         return entity.model_dump(mode="json")
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if "not found" in str(exc).lower()
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=code, detail=str(exc))
 
 
 @router.post("/entities/merge")

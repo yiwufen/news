@@ -357,3 +357,55 @@ class TestBackfillSeedAndLazyMigration:
         stats = repo.ensure_master_schema()
         assert stats["columns_added"] == 2
         assert repo._master_schema_ready is True
+
+    def test_admin_entity_edit_validates_secid_format_and_uniqueness(
+        self, tmp_path: Path
+    ) -> None:
+        from src.admin.auth import TokenPayload
+        from src.admin.service import AdminWriteService
+
+        db_path = str(tmp_path / "admin.db")
+        repo = EntityRepository(db_path)
+        now = datetime.now(UTC)
+        e1 = Entity(
+            entity_id="ent_admin_1",
+            entity_type="Company",
+            canonical_name="京东方A",
+            short_name="京东方A",
+            secid="0.000725",
+            aliases=["京东方"],
+            identifiers={"secid": "0.000725"},
+            source_ku_ids=["ku_1"],
+            created_at=now,
+            updated_at=now,
+        )
+        e2 = Entity(
+            entity_id="ent_admin_2",
+            entity_type="Company",
+            canonical_name="宁德时代",
+            aliases=["CATL"],
+            identifiers={},
+            source_ku_ids=["ku_2"],
+            created_at=now,
+            updated_at=now,
+        )
+        repo.save_batch([e1, e2])
+
+        user = TokenPayload(user_id=1, username="admin", role="admin")
+        service = AdminWriteService(db_path, user)
+        service._graph_attempted = True  # skip Neo4j connection in unit test
+
+        # Invalid format rejected with ValueError
+        with pytest.raises(ValueError, match="Invalid secid format"):
+            service.entity_edit("ent_admin_2", {"secid": "INVALID_CODE"})
+
+        # Duplicate secid owned by another entity rejected with ValueError
+        with pytest.raises(ValueError, match="already assigned"):
+            service.entity_edit("ent_admin_2", {"secid": "0.000725"})
+
+        # Valid unused secid succeeds
+        updated = service.entity_edit(
+            "ent_admin_2", {"short_name": "宁德时代", "secid": "0.300750"}
+        )
+        assert updated.secid == "0.300750"
+        assert updated.short_name == "宁德时代"

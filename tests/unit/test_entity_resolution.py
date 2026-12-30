@@ -605,3 +605,76 @@ class TestMasterDataEntityResolution:
         assert matched is not None
         assert matched.entity_id == e_ins.entity_id
         provider.embed.assert_called_once()
+
+    def test_online_resolver_anchors_unbackfilled_legal_fullname_in_place(
+        self, tmp_path: Path
+    ):
+        """Stage A3.2 must anchor unbackfilled legal-name entities in-place without duplicates."""
+        from src.entity_master import EntityMasterIndex
+        from src.marketdata.models import Instrument
+
+        repo = EntityRepository(str(tmp_path / "test.db"))
+        master = EntityMasterIndex(
+            [
+                Instrument("0.000725", "000725", 0, "京东方Ａ", "jdfa", "stock"),
+                Instrument("0.300750", "300750", 0, "宁德时代", "ndsd", "stock"),
+            ]
+        )
+        resolver = EntityResolver(repo, master_index=master)
+
+        boe_legacy = _make_entity(
+            "京东方科技集团股份有限公司",
+            aliases=["京东方"],
+        )
+        catl_legacy = _make_entity(
+            "宁德时代新能源科技股份有限公司",
+            aliases=[],
+        )
+        cache = {
+            boe_legacy.entity_id: boe_legacy,
+            catl_legacy.entity_id: catl_legacy,
+        }
+
+        res_boe = _resolve_single(resolver, "京东方", entities_cache=cache)
+        assert res_boe.entity_id == boe_legacy.entity_id
+        assert res_boe.secid == "0.000725"
+        assert res_boe.short_name == "京东方A"
+
+        res_catl = _resolve_single(resolver, "宁德时代", entities_cache=cache)
+        assert res_catl.entity_id == catl_legacy.entity_id
+        assert res_catl.secid == "0.300750"
+        assert res_catl.short_name == "宁德时代"
+
+        # No duplicate entities were created
+        assert len(cache) == 2
+
+    def test_dirty_identifiers_do_not_overwrite_anchored_secid(
+        self, tmp_path: Path
+    ):
+        """Incoming dirty entity_ref.identifiers must not overwrite master-managed secid/ticker."""
+        from src.entity_master import EntityMasterIndex
+        from src.marketdata.models import Instrument
+
+        repo = EntityRepository(str(tmp_path / "test.db"))
+        master = EntityMasterIndex(
+            [Instrument("0.000725", "000725", 0, "京东方Ａ", "jdfa", "stock")]
+        )
+        resolver = EntityResolver(repo, master_index=master)
+        cache: dict[str, Entity] = {}
+
+        first = _resolve_single(resolver, "京东方", entities_cache=cache)
+        assert first.secid == "0.000725"
+        assert first.identifiers["secid"] == "0.000725"
+        assert first.identifiers["ticker"] == "000725.SZ"
+
+        second = _resolve_single(
+            resolver,
+            "京东方",
+            identifiers={"secid": "DIRTY_VAL", "ticker": "WRONG", "isin": "CNE0000016L5"},
+            entities_cache=cache,
+        )
+        assert second.entity_id == first.entity_id
+        assert second.secid == "0.000725"
+        assert second.identifiers["secid"] == "0.000725"
+        assert second.identifiers["ticker"] == "000725.SZ"
+        assert second.identifiers["isin"] == "CNE0000016L5"

@@ -17,6 +17,7 @@ from src.entity_master import (
     clean_stock_short_name,
     extract_stock_core_name,
     format_ticker_from_secid,
+    has_subsidiary_or_region_signal,
     is_subsidiary_or_branch_name,
     parse_secid_parts,
     parse_security_code,
@@ -549,6 +550,11 @@ _MATCH_BASE_SCORES: dict[EntityMatchReason, float] = {
 _SEARCH_IDENTIFIER_KEYS: tuple[str, ...] = tuple(sorted(IDENTIFIER_CODE_KEYS | {"hk_secid"}))
 
 
+def _escape_like(value: str) -> str:
+    """Escape SQLite LIKE wildcards ('%', '_', '\\') for literal matching."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _build_candidate_secids(q_clean: str) -> list[str]:
     """Derive possible EastMoney secids from a query string."""
     secids: list[str] = []
@@ -736,7 +742,9 @@ class SyncEntitySearchRepository:
                     _collect(rows)
 
                 # --- Pass 2: bounded prefix + contains fallback ---
-                need_pass2 = len(candidates) < _PASS1_SUFFICIENT_THRESHOLD or offset > 0
+                # Keep pagination total & candidate set deterministic across pages:
+                # do not vary Pass 2 execution based on offset.
+                need_pass2 = len(candidates) < _PASS1_SUFFICIENT_THRESHOLD
                 if need_pass2 and len(candidates) < MAX_SEARCH_CANDIDATES:
                     prefix_targets = list(
                         dict.fromkeys(p for p in (q_clean, cross_zh or "") if p)
@@ -746,8 +754,8 @@ class SyncEntitySearchRepository:
                             if len(candidates) >= MAX_SEARCH_CANDIDATES:
                                 break
                             rows = conn.execute(
-                                f"SELECT e.payload FROM entities e WHERE e.short_name LIKE ?{extra_sql} LIMIT ?",
-                                [f"{pt}%", *extra_params, MAX_SEARCH_CANDIDATES - len(candidates)],
+                                f"SELECT e.payload FROM entities e WHERE e.short_name LIKE ? ESCAPE '\\'{extra_sql} LIMIT ?",
+                                [f"{_escape_like(pt)}%", *extra_params, MAX_SEARCH_CANDIDATES - len(candidates)],
                             ).fetchall()
                             _collect(rows)
 
@@ -755,8 +763,8 @@ class SyncEntitySearchRepository:
                         if len(candidates) >= MAX_SEARCH_CANDIDATES:
                             break
                         rows = conn.execute(
-                            f"SELECT e.payload FROM entities e WHERE e.normalized_name LIKE ?{extra_sql} LIMIT ?",
-                            [f"{np}%", *extra_params, MAX_SEARCH_CANDIDATES - len(candidates)],
+                            f"SELECT e.payload FROM entities e WHERE e.normalized_name LIKE ? ESCAPE '\\'{extra_sql} LIMIT ?",
+                            [f"{_escape_like(np)}%", *extra_params, MAX_SEARCH_CANDIDATES - len(candidates)],
                         ).fetchall()
                         _collect(rows)
 
@@ -768,10 +776,10 @@ class SyncEntitySearchRepository:
                             SELECT DISTINCT e.payload
                             FROM entities e
                             JOIN entity_aliases a ON e.entity_id = a.entity_id
-                            WHERE a.normalized_alias LIKE ?{extra_sql}
+                            WHERE a.normalized_alias LIKE ? ESCAPE '\\'{extra_sql}
                             LIMIT ?
                             """,
-                            [f"{np}%", *extra_params, MAX_SEARCH_CANDIDATES - len(candidates)],
+                            [f"{_escape_like(np)}%", *extra_params, MAX_SEARCH_CANDIDATES - len(candidates)],
                         ).fetchall()
                         _collect(rows)
 
@@ -783,23 +791,24 @@ class SyncEntitySearchRepository:
                         for ct in contains_targets:
                             if remaining <= 0:
                                 break
+                            escaped_ct = _escape_like(ct)
                             if has_master_cols:
                                 rows = conn.execute(
                                     f"""
                                     SELECT e.payload FROM entities e
-                                    WHERE (e.short_name LIKE ? OR e.canonical_name LIKE ?){extra_sql}
+                                    WHERE (e.short_name LIKE ? ESCAPE '\\' OR e.canonical_name LIKE ? ESCAPE '\\'){extra_sql}
                                     LIMIT ?
                                     """,
-                                    [f"%{ct}%", f"%{ct}%", *extra_params, remaining],
+                                    [f"%{escaped_ct}%", f"%{escaped_ct}%", *extra_params, remaining],
                                 ).fetchall()
                             else:
                                 rows = conn.execute(
                                     f"""
                                     SELECT e.payload FROM entities e
-                                    WHERE e.canonical_name LIKE ?{extra_sql}
+                                    WHERE e.canonical_name LIKE ? ESCAPE '\\'{extra_sql}
                                     LIMIT ?
                                     """,
-                                    [f"%{ct}%", *extra_params, remaining],
+                                    [f"%{escaped_ct}%", *extra_params, remaining],
                                 ).fetchall()
                             _collect(rows)
                             remaining = min(100, MAX_SEARCH_CANDIDATES - len(candidates))
@@ -814,9 +823,7 @@ class SyncEntitySearchRepository:
             if v
         }
         # Detect whether the query itself looks like a subsidiary/region query
-        query_has_sub_signal = bool(
-            q_norm and is_subsidiary_or_branch_name(q_clean, q_norm)
-        )
+        query_has_sub_signal = has_subsidiary_or_region_signal(q_clean)
 
         scored_items: list[EntitySearchItem] = []
         for ent in candidates.values():
