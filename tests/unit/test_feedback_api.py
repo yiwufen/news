@@ -6,9 +6,11 @@ import hashlib
 import json
 import shutil
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from starlette.applications import Starlette
 from starlette.routing import Mount
@@ -320,6 +322,9 @@ def test_export_feedback_to_eval_queues_dry_run_and_mark_exported(tmp_path: Path
     )
     assert out_file.exists()
     assert res["metadata"]["marked_exported"] is True
+    # Disk JSON metadata must match returned metadata
+    disk_payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert disk_payload["metadata"]["marked_exported"] is True
     assert len(res["queues"]["attribution_role_cases"]) == 1
     assert len(res["queues"]["noise_filter_cases"]) == 1
     assert len(res["queues"]["useful_relevance_cases"]) == 1
@@ -331,3 +336,46 @@ def test_export_feedback_to_eval_queues_dry_run_and_mark_exported(tmp_path: Path
         status="pending",
     )
     assert res2["metadata"]["total_records"] == 0
+
+    # Protected filenames rejected case-insensitively
+    for protected_name in ("EVAL_SNAPSHOT.DB", "Golden_Dataset_v3.json", "BASELINE.JSON"):
+        with pytest.raises(ValueError, match="protected"):
+            export_feedback(
+                feedback_db_path=fb_path,
+                output_path=tmp_path / protected_name,
+            )
+
+
+def test_feedback_ensure_schema_thread_safe_and_external_conn_boundary(tmp_path: Path) -> None:
+    from src.sync_api.feedback import SyncFeedbackRepository
+    from src.sync_api.schemas import FeedbackCreateRequest
+
+    kb_path = tmp_path / "news.db"
+    fb_path = tmp_path / "feedback_concurrent.db"
+    ku_id, _ = _seed_kb(kb_path)
+
+    repo = SyncFeedbackRepository(db_path=str(kb_path), feedback_db_path=str(fb_path))
+
+    # Passing an external uncommitted connection must NOT flip _schema_ready prematurely
+    ext_conn = sqlite3.connect(fb_path)
+    try:
+        repo.ensure_schema(ext_conn)
+        assert repo._schema_ready is False
+        ext_conn.rollback()
+    finally:
+        ext_conn.close()
+
+    # Concurrent first-time submissions safely initialize schema and persist all rows
+    def _worker(idx: int) -> str:
+        req = FeedbackCreateRequest(
+            ku_id=ku_id,
+            label="useful",
+            external_id=f"concurrent-{idx}",
+        )
+        return repo.submit_feedback(req, caller_id="fin-trace").feedback_id
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        ids = list(pool.map(_worker, range(8)))
+
+    assert len(set(ids)) == 8
+    assert repo._schema_ready is True

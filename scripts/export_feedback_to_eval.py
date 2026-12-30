@@ -30,10 +30,24 @@ _PROTECTED_FILENAMES = frozenset({
 
 
 def _assert_safe_output_path(output_path: Path) -> None:
-    if output_path.name in _PROTECTED_FILENAMES:
+    candidate_names = {
+        output_path.name.lower(),
+        output_path.resolve().name.lower(),
+    }
+    if candidate_names & _PROTECTED_FILENAMES:
         raise ValueError(
             f"Refusing to overwrite protected eval artifact: {output_path}"
         )
+
+
+def _write_json_atomic(out_path: Path, payload: dict[str, Any]) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    tmp_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp_path, out_path)
 
 
 def export_feedback(
@@ -198,13 +212,7 @@ def export_feedback(
     if dry_run:
         return payload
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
-    tmp_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(tmp_path, out_path)
+    _write_json_atomic(out_path, payload)
 
     if mark_exported and exported_ids and db_path.exists():
         conn = sqlite3.connect(db_path)
@@ -218,6 +226,8 @@ def export_feedback(
             payload["metadata"]["marked_exported"] = True
         finally:
             conn.close()
+        # Refresh persisted JSON atomically so disk metadata matches stdout/return value
+        _write_json_atomic(out_path, payload)
 
     return payload
 

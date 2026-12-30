@@ -88,14 +88,24 @@ def normalize_and_validate_url(
         logger.warning("Rejected URL (empty or exceeds %d chars)", MAX_URL_LENGTH)
         return None
 
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
-        logger.warning("Rejected URL containing control characters")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate) or "\\" in candidate:
+        logger.warning("Rejected URL containing control characters or backslashes")
         return None
 
     try:
         parsed = urlparse(candidate)
     except ValueError:
         logger.warning("Rejected unparseable URL: %r", candidate[:120])
+        return None
+
+    try:
+        port = parsed.port
+    except ValueError:
+        logger.warning("Rejected URL with invalid port: %r", candidate[:120])
+        return None
+
+    if port is not None and port not in (80, 443):
+        logger.warning("Rejected URL with disallowed port %d", port)
         return None
 
     scheme = parsed.scheme.lower()
@@ -123,6 +133,8 @@ def normalize_and_validate_url(
             logger.warning("Rejected non-HTTPS URL for host %r", hostname)
             return None
         scheme = "https"
+        if port == 80:
+            port = None
 
     # Reject path traversal segments
     path_segments = [seg for seg in parsed.path.split("/") if seg]
@@ -130,7 +142,7 @@ def normalize_and_validate_url(
         logger.warning("Rejected URL with path traversal: %r", candidate[:120])
         return None
 
-    netloc = hostname if parsed.port is None else f"{hostname}:{parsed.port}"
+    netloc = hostname if port is None else f"{hostname}:{port}"
     normalized = urlunparse(
         (scheme, netloc, parsed.path or "/", parsed.params, parsed.query, "")
     )

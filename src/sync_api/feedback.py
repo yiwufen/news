@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -83,6 +84,7 @@ class SyncFeedbackRepository:
             feedback_db_path if feedback_db_path is not None else derive_feedback_db_path(db_path)
         )
         self._schema_ready = False
+        self._schema_lock = threading.Lock()
         if ensure_schema:
             self.ensure_schema()
 
@@ -114,67 +116,70 @@ class SyncFeedbackRepository:
         return conn
 
     def ensure_schema(self, conn: sqlite3.Connection | None = None) -> None:
-        """Idempotently initialize ``ku_feedback`` schema in ``feedback.db``."""
+        """Idempotently initialize ``ku_feedback`` schema in ``feedback.db`` (thread-safe)."""
         if self._schema_ready:
             return
-        own_conn = conn is None
-        connection = conn or self._connect_feedback()
-        try:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS ku_feedback (
-                    feedback_id        TEXT PRIMARY KEY,
-                    caller_id          TEXT NOT NULL,
-                    external_id        TEXT,
-                    ku_id              TEXT NOT NULL,
-                    entity_id          TEXT,
-                    cluster_id         TEXT,
-                    label              TEXT NOT NULL CHECK (label IN ('useful', 'noise', 'wrong_attribution')),
-                    expected_role      TEXT,
-                    expected_entity_id TEXT,
-                    reason_code        TEXT,
-                    comment            TEXT,
-                    source_context     TEXT NOT NULL DEFAULT '{}',
-                    ku_snapshot_json   TEXT NOT NULL,
-                    status             TEXT NOT NULL DEFAULT 'pending'
-                                       CHECK (status IN ('pending', 'reviewed', 'exported', 'rejected')),
-                    submitted_at       TEXT,
-                    created_at         TEXT NOT NULL,
-                    exported_at        TEXT
+        with self._schema_lock:
+            if self._schema_ready:
+                return
+            own_conn = conn is None
+            connection = conn or self._connect_feedback()
+            try:
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS ku_feedback (
+                        feedback_id        TEXT PRIMARY KEY,
+                        caller_id          TEXT NOT NULL,
+                        external_id        TEXT,
+                        ku_id              TEXT NOT NULL,
+                        entity_id          TEXT,
+                        cluster_id         TEXT,
+                        label              TEXT NOT NULL CHECK (label IN ('useful', 'noise', 'wrong_attribution')),
+                        expected_role      TEXT,
+                        expected_entity_id TEXT,
+                        reason_code        TEXT,
+                        comment            TEXT,
+                        source_context     TEXT NOT NULL DEFAULT '{}',
+                        ku_snapshot_json   TEXT NOT NULL,
+                        status             TEXT NOT NULL DEFAULT 'pending'
+                                           CHECK (status IN ('pending', 'reviewed', 'exported', 'rejected')),
+                        submitted_at       TEXT,
+                        created_at         TEXT NOT NULL,
+                        exported_at        TEXT
+                    )
+                    """
                 )
-                """
-            )
-            connection.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_ku_feedback_idempotency
-                    ON ku_feedback(caller_id, external_id)
-                    WHERE external_id IS NOT NULL AND external_id != ''
-                """
-            )
-            connection.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_ku_feedback_status_created
-                    ON ku_feedback(status, created_at)
-                """
-            )
-            connection.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_ku_feedback_label
-                    ON ku_feedback(label, created_at)
-                """
-            )
-            connection.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_ku_feedback_ku_id
-                    ON ku_feedback(ku_id)
-                """
-            )
-            if own_conn:
-                connection.commit()
-            self._schema_ready = True
-        finally:
-            if own_conn:
-                connection.close()
+                connection.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_ku_feedback_idempotency
+                        ON ku_feedback(caller_id, external_id)
+                        WHERE external_id IS NOT NULL AND external_id != ''
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_ku_feedback_status_created
+                        ON ku_feedback(status, created_at)
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_ku_feedback_label
+                        ON ku_feedback(label, created_at)
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_ku_feedback_ku_id
+                        ON ku_feedback(ku_id)
+                    """
+                )
+                if own_conn:
+                    connection.commit()
+                    self._schema_ready = True
+            finally:
+                if own_conn:
+                    connection.close()
 
     def _fetch_ku_and_validate_entities(
         self,
@@ -326,8 +331,8 @@ class SyncFeedbackRepository:
         snapshot_json = json.dumps(ku_snapshot, ensure_ascii=False)
 
         try:
+            self.ensure_schema()
             with self._connect_feedback() as conn:
-                self.ensure_schema(conn)
                 if external_id is not None:
                     existing = conn.execute(
                         """

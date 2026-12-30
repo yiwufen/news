@@ -65,7 +65,7 @@ def test_normalize_entity_role_synonyms_and_priority() -> None:
 
 
 def test_resolve_extracted_entity_role_context_fallbacks() -> None:
-    # Rule 1: Announcement issuer matching doc_tickers -> actor
+    # Rule 1: Announcement issuer matching doc_tickers (both ticker and secid formats) -> actor
     assert (
         resolve_extracted_entity_role(
             None,
@@ -75,7 +75,42 @@ def test_resolve_extracted_entity_role_context_fallbacks() -> None:
             unit_type="financial_performance",
             source_type="announcement",
             doc_tickers=["300750.SZ"],
-            all_entities=[{"mention": "宁德时代", "entity_type": "Company"}],
+            all_entities=[
+                {"mention": "宁德时代", "entity_type": "Company"},
+                {"mention": "其他公司", "entity_type": "Company"},
+            ],
+        )
+        == EntityRole.ACTOR
+    )
+    assert (
+        resolve_extracted_entity_role(
+            None,
+            mention="宁德时代",
+            entity_type="Company",
+            identifiers={"secid": "0.300750"},
+            unit_type="disclosure",
+            source_type="announcement",
+            doc_tickers=["300750.SZ"],
+            all_entities=[
+                {"mention": "宁德时代", "entity_type": "Company"},
+                {"mention": "其他公司", "entity_type": "Company"},
+            ],
+        )
+        == EntityRole.ACTOR
+    )
+    assert (
+        resolve_extracted_entity_role(
+            None,
+            mention="腾讯控股",
+            entity_type="Company",
+            identifiers={"secid": "116.00700"},
+            unit_type="disclosure",
+            source_type="announcement",
+            doc_tickers=["00700.HK"],
+            all_entities=[
+                {"mention": "腾讯控股", "entity_type": "Company"},
+                {"mention": "其他公司", "entity_type": "Company"},
+            ],
         )
         == EntityRole.ACTOR
     )

@@ -862,17 +862,34 @@ def resolve_extracted_entity_role(
     if normalized != EntityRole.UNKNOWN:
         return normalized
 
-    # Rule 1: Exchange announcement issuer matching document tickers -> actor
+    # Rule 1: Exchange announcement issuer matching document tickers/secids -> actor
     if source_type == "announcement" and doc_tickers:
+        from src.entity_master import parse_security_code
+
         doc_ticker_upper = {t.strip().upper() for t in doc_tickers if t and t.strip()}
+        doc_secids = {
+            secid
+            for t in doc_ticker_upper
+            if (secid := parse_security_code(t)) is not None
+        }
         doc_codes = {t.split(".", 1)[0] for t in doc_ticker_upper}
         id_vals = {
             str(v).strip().upper()
             for v in (identifiers or {}).values()
             if isinstance(v, str) and v.strip()
         }
-        id_codes = {v.split(".", 1)[0] for v in id_vals}
-        if (id_vals & doc_ticker_upper) or (id_codes & doc_codes):
+        id_secids = {
+            secid
+            for v in id_vals
+            if (secid := parse_security_code(v)) is not None
+        }
+        id_codes = {
+            part
+            for v in id_vals
+            for part in (v.split(".", 1)[0], v.split(".", 1)[-1])
+            if part and len(part) >= 4
+        }
+        if (id_vals & doc_ticker_upper) or (id_secids & doc_secids) or (id_codes & doc_codes):
             return EntityRole.ACTOR
         if entity_type in ("Company", None) and len(all_entities) == 1:
             return EntityRole.ACTOR

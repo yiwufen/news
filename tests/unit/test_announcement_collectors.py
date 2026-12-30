@@ -52,10 +52,10 @@ def test_normalize_and_validate_url_security() -> None:
         )
         == "https://static.cninfo.com.cn/finalpage/2026-12-29/1.pdf"
     )
-    # HTTP upgraded to HTTPS when host is in upgrade_http_hosts
+    # HTTP upgraded to HTTPS when host is in upgrade_http_hosts (dropping :80)
     assert (
         normalize_and_validate_url(
-            "http://static.cninfo.com.cn/finalpage/2026-12-29/1.pdf",
+            "http://static.cninfo.com.cn:80/finalpage/2026-12-29/1.pdf",
             allowed_hosts=CNINFO_HOSTS,
             upgrade_http_hosts=CNINFO_HOSTS,
         )
@@ -69,9 +69,14 @@ def test_normalize_and_validate_url_security() -> None:
         )
         is None
     )
-    # Non-allowlisted host, javascript:, data:, file:, credentials, private IPs, path traversal rejected
+    # Non-allowlisted host, invalid/disallowed ports, backslashes, javascript:, data:, file:,
+    # credentials, private IPs, path traversal rejected (never raises)
     for bad_url in (
         "https://evil.example.com/1.pdf",
+        "https://static.cninfo.com.cn:99999/1.pdf",
+        "https://static.cninfo.com.cn:abc/1.pdf",
+        "https://static.cninfo.com.cn:8080/1.pdf",
+        r"https://static.cninfo.com.cn/a\..\secret.pdf",
         "javascript:alert(1)",
         "data:text/html,abc",
         "file:///etc/passwd",
@@ -130,6 +135,48 @@ def test_parse_cninfo_empty_and_invalid_schema() -> None:
         parse_cninfo_payload(["not", "a", "dict"])
     with pytest.raises(ValueError):
         parse_cninfo_payload({"announcements": "bad"})
+
+
+def test_parse_cninfo_out_of_range_timestamps_skipped_safely() -> None:
+    payload = {
+        "announcements": [
+            {
+                "announcementId": "bad_overflow",
+                "secCode": "300750",
+                "secName": "宁德时代",
+                "announcementTitle": "越界正时间戳公告",
+                "announcementTime": 999999999999999999,
+                "adjunctUrl": "finalpage/2026-12-29/1.PDF",
+            },
+            {
+                "announcementId": "bad_negative",
+                "secCode": "300750",
+                "secName": "宁德时代",
+                "announcementTitle": "越界负时间戳公告",
+                "announcementTime": -9999999999999999,
+                "adjunctUrl": "finalpage/2026-12-29/2.PDF",
+            },
+            {
+                "announcementId": "bad_str_overflow",
+                "secCode": "300750",
+                "secName": "宁德时代",
+                "announcementTitle": "越界字符串时间戳公告",
+                "announcementTime": "999999999999999999",
+                "adjunctUrl": "finalpage/2026-12-29/3.PDF",
+            },
+            {
+                "announcementId": "good_1",
+                "secCode": "300750",
+                "secName": "宁德时代",
+                "announcementTitle": "正常公告",
+                "announcementTime": 1798502400000,
+                "adjunctUrl": "finalpage/2026-12-29/4.PDF",
+            },
+        ]
+    }
+    articles = parse_cninfo_payload(payload)
+    assert len(articles) == 1
+    assert articles[0].doc_id == "cninfo_good_1"
 
 
 def test_cninfo_collector_mock_transport_and_rate_limit() -> None:

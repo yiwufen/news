@@ -53,14 +53,20 @@ def _clean_title(raw_title: str) -> str:
 def _parse_cninfo_timestamp(raw_time: Any) -> tuple[str, str]:
     """Convert CNINFO announcementTime (epoch ms or CST date string) to (utc_iso, cst_date)."""
     if isinstance(raw_time, (int, float)):
-        dt_utc = datetime.fromtimestamp(float(raw_time) / 1000.0, tz=UTC)
+        try:
+            dt_utc = datetime.fromtimestamp(float(raw_time) / 1000.0, tz=UTC)
+        except (ValueError, OverflowError, OSError) as exc:
+            raise ValueError(f"Out-of-range CNINFO announcementTime: {raw_time!r}") from exc
         dt_cst = dt_utc.astimezone(_CST)
         return dt_utc.isoformat(), dt_cst.strftime("%Y-%m-%d")
 
     if isinstance(raw_time, str):
         text = raw_time.strip()
-        if text.isdigit():
-            dt_utc = datetime.fromtimestamp(int(text) / 1000.0, tz=UTC)
+        if text.isdigit() or (text.startswith("-") and text[1:].isdigit()):
+            try:
+                dt_utc = datetime.fromtimestamp(int(text) / 1000.0, tz=UTC)
+            except (ValueError, OverflowError, OSError) as exc:
+                raise ValueError(f"Out-of-range CNINFO announcementTime: {raw_time!r}") from exc
             dt_cst = dt_utc.astimezone(_CST)
             return dt_utc.isoformat(), dt_cst.strftime("%Y-%m-%d")
         for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
