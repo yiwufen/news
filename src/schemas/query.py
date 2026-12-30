@@ -62,12 +62,14 @@ class QueryFilters:
     event_types: list[str] | None = None
     edge_role: list[str] | None = None
     edge_scope: list[str] | None = None
+    edge_nature: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "event_types": self.event_types,
             "edge_role": self.edge_role,
             "edge_scope": self.edge_scope,
+            "edge_nature": self.edge_nature,
         }
 
 
@@ -110,6 +112,7 @@ def make_query(
     *,
     edge_role: list[str] | None = None,
     edge_scope: list[str] | None = None,
+    edge_nature: list[str] | None = None,
     original_query: str | None = None,
 ) -> StructuredQuery:
     """Build a StructuredQuery without LLM parsing.
@@ -139,6 +142,9 @@ def make_query(
     edge_scope:
         Optional multi-hop pruning filter on INVOLVED_IN edge scope.
         Values: ``"corporate"`` / ``"environment"``. None = no pruning.
+    edge_nature:
+        Optional multi-hop pruning filter on INVOLVED_IN edge nature.
+        Values: ``"action"`` / ``"reaction"``. None = no pruning.
     original_query:
         Optional raw query text (e.g. a topic phrase like ``"半导体"`` when
         ``entities`` is empty). Falls back to ``", ".join(entities)`` when
@@ -165,6 +171,7 @@ def make_query(
             event_types=event_types,
             edge_role=edge_role,
             edge_scope=edge_scope,
+            edge_nature=edge_nature,
         ),
         original_query=effective_query,
         hops=hops,

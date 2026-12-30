@@ -145,7 +145,7 @@ def canonical_cache_key(tool_name: str, params: dict[str, Any]) -> str:
                 "COMPARATIVE_ANALYSIS",
             ):
                 norm[k] = [str(x).strip() for x in v]
-            elif k in ("entities", "event_types", "edge_role", "edge_scope", "cluster_ids"):
+            elif k in ("entities", "event_types", "edge_role", "edge_scope", "edge_nature", "cluster_ids"):
                 norm[k] = sorted({str(x).strip() for x in v})
             else:
                 norm[k] = v
@@ -468,6 +468,11 @@ class BulkheadPool:
                 max_queue=env_int("MCP_LANE_HEAVY_QUEUE", 6, minimum=0),
                 acquire_timeout=env_float("MCP_LANE_HEAVY_TIMEOUT", 8.0),
             ),
+            "sync": LaneConfig(
+                max_concurrency=env_int("MCP_LANE_SYNC_CONCURRENCY", 8),
+                max_queue=env_int("MCP_LANE_SYNC_QUEUE", 32, minimum=0),
+                acquire_timeout=env_float("MCP_LANE_SYNC_TIMEOUT", 5.0),
+            ),
         }
         effective = configs if configs is not None else default_configs
         self._lanes: dict[str, LaneLimiter] = {
@@ -481,7 +486,7 @@ class BulkheadPool:
         """Sum of max_concurrency across blocking sync-thread lanes."""
         return sum(
             self._lanes[n]._max_concurrency
-            for n in ("fast", "standard", "heavy")
+            for n in ("fast", "standard", "heavy", "sync")
             if n in self._lanes
         )
 

@@ -75,6 +75,10 @@ def cmd_search(args: argparse.Namespace) -> None:
         event_types=args.event_types,
         hops=args.hops or 1,
         target_entity=args.target_entity,
+        edge_role=getattr(args, "edge_role", None),
+        edge_scope=getattr(args, "edge_scope", None),
+        edge_nature=getattr(args, "edge_nature", None),
+        original_query=getattr(args, "query", None),
     )
 
     # Capture stdout during pipeline execution to isolate Neo4j driver warnings
@@ -127,31 +131,56 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
     import uvicorn
 
+    from anyio import CapacityLimiter
+
     from src.admin.mcp_logger import MCPCallLogger
     from src.admin.mcp_middleware import MCPCallTrackingMiddleware
     from src.graph.connection import close_connection
+    from src.mcp_resilience import BulkheadPool, CorpusEpochReader, env_int
     from src.mcp_server import (
         MCPApiKeyMiddleware,
         MCPRateLimitMiddleware,
+        _DEFAULT_THREAD_LIMIT,
         create_server,
     )
     from src.paths import derive_metrics_db_path
+    from src.sync_api import create_sync_app
 
     # Mark this process as the serve process so retrieval paths use shared
     # read-only singletons (one FAISS index, one set of repos in memory).
     os.environ["KNOWLEDGE_SERVE_MODE"] = "1"
 
+    bulkhead = BulkheadPool()
+    epoch_reader = CorpusEpochReader(args.db)
+    configured_threads = env_int("MCP_THREAD_LIMIT", _DEFAULT_THREAD_LIMIT)
+    thread_limiter = CapacityLimiter(
+        max(configured_threads, bulkhead.sync_lane_capacity_sum())
+    )
+
     server = create_server(
         host=args.host,
         port=args.port,
         db_path=args.db,
+        bulkhead=bulkhead,
+        epoch_reader=epoch_reader,
+        limiter=thread_limiter,
     )
 
     starlette_app = server.streamable_http_app()
     metrics_db_path = derive_metrics_db_path(args.db)
     call_logger = MCPCallLogger(metrics_db_path)
+
+    sync_app = create_sync_app(
+        db_path=args.db,
+        bulkhead=bulkhead,
+        epoch_reader=epoch_reader,
+        call_logger=call_logger,
+        limiter=thread_limiter,
+    )
+    starlette_app.mount("/api/sync/v1", sync_app)
+
     # Starlette middleware executes LIFO (last added = outermost):
-    # Auth (outermost) -> RateLimit -> CallTracking (innermost) -> FastMCP
+    # Auth (outermost) -> RateLimit -> CallTracking (innermost) -> FastMCP / SyncAPI
     starlette_app.add_middleware(MCPCallTrackingMiddleware, logger=call_logger)
     starlette_app.add_middleware(MCPRateLimitMiddleware, logger=call_logger)
     starlette_app.add_middleware(MCPApiKeyMiddleware)
@@ -164,7 +193,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
     transport: str = "streamable-http"
     print(
         f"MCP server starting on http://{args.host}:{args.port}/mcp "
-        f"(transport: {transport})"
+        f"(transport: {transport}) and Sync API on "
+        f"http://{args.host}:{args.port}/api/sync/v1"
     )
     uvicorn.run(
         starlette_app,
@@ -413,6 +443,22 @@ def main() -> None:
     search_parser.add_argument(
         "--target-entity", default=None,
         help="Second entity for A-B relationship path query (requires --intent RELATIONSHIP_QUERY)"
+    )
+    search_parser.add_argument(
+        "--query", default=None,
+        help="Optional semantic query phrase (e.g. for TOPIC_RESEARCH or semantic reranking)"
+    )
+    search_parser.add_argument(
+        "--edge-role", nargs="+", default=None,
+        help="Optional INVOLVED_IN edge role pruning filter (subject, object)"
+    )
+    search_parser.add_argument(
+        "--edge-scope", nargs="+", default=None,
+        help="Optional INVOLVED_IN edge scope pruning filter (corporate, environment)"
+    )
+    search_parser.add_argument(
+        "--edge-nature", nargs="+", default=None,
+        help="Optional INVOLVED_IN edge nature pruning filter (action, reaction)"
     )
     search_parser.add_argument(
         "--top-k", type=int, default=20, help="Max results to return (default: 20)"
