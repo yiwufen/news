@@ -87,3 +87,58 @@ def test_valid_time_range_passes(search_tool):
         search_tool, entities=["比亚迪"], time_range="2025-04-01:2026-05-24"
     )
     assert result == {"ok": True}
+
+
+def test_invalid_edge_role_scope_nature_rejected(search_tool):
+    r_role = _call(search_tool, entities=["比亚迪"], edge_role=["actor"])
+    assert "error" in r_role and "subject" in r_role["error"]
+
+    r_scope = _call(search_tool, entities=["比亚迪"], edge_scope=["global"])
+    assert "error" in r_scope and "corporate" in r_scope["error"]
+
+    r_nature = _call(search_tool, entities=["比亚迪"], edge_nature=["rumor"])
+    assert "error" in r_nature and "action" in r_nature["error"]
+
+
+def test_query_max_length_rejected(search_tool):
+    r_long = _call(search_tool, entities=[], intent="TOPIC_RESEARCH", query="x" * 501)
+    assert "error" in r_long and "500" in r_long["error"]
+
+
+def test_edge_nature_and_query_pass_through_and_backward_compat(monkeypatch):
+    from src.mcp_server import create_server
+
+    captured_queries = []
+    fake_pipeline = mock.MagicMock()
+    fake_pipeline.to_dict.return_value = {"ok": True}
+
+    def _fake_run_pipeline(**kwargs):
+        captured_queries.append(kwargs["structured_query"])
+        return fake_pipeline
+
+    monkeypatch.setattr("src.orchestration.graph.run_pipeline", _fake_run_pipeline)
+    server = create_server()
+    tool = server._tool_manager.get_tool("search_knowledge")
+
+    # 1. Backward compatible call without edge_nature / query
+    res_old = _call(tool, entities=["比亚迪", "宁德时代"])
+    assert res_old == {"ok": True}
+    q_old = captured_queries[-1]
+    assert q_old.original_query == "比亚迪, 宁德时代"
+    assert q_old.filters.edge_nature is None
+
+    # 2. Explicit edge_role / edge_scope / edge_nature / query
+    res_new = _call(
+        tool,
+        entities=["比亚迪"],
+        edge_role=["subject"],
+        edge_scope=["corporate"],
+        edge_nature=["action"],
+        query="新能源车产能扩张",
+    )
+    assert res_new == {"ok": True}
+    q_new = captured_queries[-1]
+    assert q_new.original_query == "新能源车产能扩张"
+    assert q_new.filters.edge_role == ["subject"]
+    assert q_new.filters.edge_scope == ["corporate"]
+    assert q_new.filters.edge_nature == ["action"]

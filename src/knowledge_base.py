@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -197,6 +198,31 @@ class KnowledgeUnit(BaseModel):
         return self
 
 
+CANONICAL_UTC_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+_CANONICAL_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
+
+
+def format_canonical_utc(value: datetime | str) -> str:
+    """Normalize a datetime or ISO/SQLite timestamp string to 27-char UTC format.
+
+    Format: ``YYYY-MM-DDTHH:MM:SS.ffffffZ``.
+    Fixed-width 27-char UTC ensures SQLite TEXT lexicographical order is
+    strictly equivalent to chronological order.
+    """
+    if isinstance(value, datetime):
+        dt = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        return dt.strftime(CANONICAL_UTC_FORMAT)
+    if not isinstance(value, str):
+        raise ValueError(f"Unsupported timestamp type: {type(value).__name__}")
+    text = value.strip()
+    if not text:
+        raise ValueError("Timestamp string cannot be empty")
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    parsed = datetime.fromisoformat(normalized)
+    dt = parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return dt.strftime(CANONICAL_UTC_FORMAT)
+
+
 def ensure_datetime(value: str | datetime) -> datetime:
     """Normalize a string or datetime into a timezone-aware datetime."""
     if isinstance(value, datetime):
@@ -342,37 +368,63 @@ class KnowledgeUnitRepository(_SQLiteRepository):
 
     def __init__(self, db_path: str = "data/news.db"):
         super().__init__(db_path)
+        self._sync_schema_ready: bool = False
         self._init_table()
         self._ensure_materialized_search_state()
 
     def _init_table(self) -> None:
         with self._connect() as connection:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS knowledge_units (
-                    ku_id TEXT PRIMARY KEY,
-                    doc_id TEXT NOT NULL,
-                    unit_kind TEXT NOT NULL,
-                    unit_type TEXT NOT NULL,
-                    summary TEXT NOT NULL,
-                    primary_mentions TEXT NOT NULL,
-                    entity_ids TEXT NOT NULL DEFAULT '[]',
-                    event_time TEXT,
-                    published_at TEXT NOT NULL,
-                    cluster_id TEXT,
-                    conflict_status TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    payload TEXT NOT NULL,
-                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            table_exists = (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'knowledge_units'"
+                ).fetchone()
+                is not None
+            )
+            if not table_exists:
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS knowledge_units (
+                        ku_id TEXT PRIMARY KEY,
+                        doc_id TEXT NOT NULL,
+                        unit_kind TEXT NOT NULL,
+                        unit_type TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        primary_mentions TEXT NOT NULL,
+                        entity_ids TEXT NOT NULL DEFAULT '[]',
+                        event_time TEXT,
+                        published_at TEXT NOT NULL,
+                        ingested_at TEXT,
+                        cluster_id TEXT,
+                        conflict_status TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
                 )
-                """
-            )
-            self._ensure_column(
-                connection,
-                "knowledge_units",
-                "entity_ids",
-                "TEXT NOT NULL DEFAULT '[]'",
-            )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_ku_ingested_ku_id ON knowledge_units(ingested_at, ku_id)"
+                )
+                self._create_ku_entity_map_table(connection)
+                self._sync_schema_ready = True
+            else:
+                self._ensure_column(
+                    connection,
+                    "knowledge_units",
+                    "entity_ids",
+                    "TEXT NOT NULL DEFAULT '[]'",
+                )
+                columns = {
+                    row["name"]
+                    for row in connection.execute("PRAGMA table_info(knowledge_units)").fetchall()
+                }
+                has_ku_entity_map = (
+                    connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ku_entity_map'"
+                    ).fetchone()
+                    is not None
+                )
+                self._sync_schema_ready = ("ingested_at" in columns) and has_ku_entity_map
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_knowledge_units_doc_id ON knowledge_units(doc_id)"
             )
@@ -397,6 +449,151 @@ class KnowledgeUnitRepository(_SQLiteRepository):
                 """
             )
             connection.commit()
+
+    def _create_ku_entity_map_table(self, connection: sqlite3.Connection) -> None:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ku_entity_map (
+                entity_id TEXT NOT NULL,
+                ku_id TEXT NOT NULL,
+                ingested_at TEXT NOT NULL,
+                PRIMARY KEY (entity_id, ku_id)
+            )
+            """
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ku_entity_map_cursor ON ku_entity_map(entity_id, ingested_at, ku_id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ku_entity_map_ku_id ON ku_entity_map(ku_id)"
+        )
+
+    def ensure_sync_schema(
+        self,
+        connection: sqlite3.Connection | None = None,
+    ) -> dict[str, int]:
+        """Idempotently migrate SQLite schema and backfill sync-plane state.
+
+        Must NOT be called from read-only retrieval initialization paths (such as
+        ``KnowledgeSearcher`` / ``run_pipeline``) so immutable fixture DBs like
+        ``tests/fixtures/eval_snapshot.db`` remain byte-for-byte untouched.
+        """
+        conn = connection or self._connect()
+        own_connection = connection is None
+        ingested_backfilled = 0
+        entity_map_inserted = 0
+        try:
+            if own_connection:
+                conn.execute("BEGIN IMMEDIATE")
+
+            self._ensure_column(conn, "knowledge_units", "ingested_at", "TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ku_ingested_ku_id ON knowledge_units(ingested_at, ku_id)"
+            )
+            self._create_ku_entity_map_table(conn)
+
+            # Backfill missing or non-canonical ingested_at values deterministically:
+            # updated_at -> payload.time.extracted_at -> published_at -> now(UTC)
+            rows_to_backfill = conn.execute(
+                """
+                SELECT ku_id, updated_at, published_at, payload, ingested_at
+                FROM knowledge_units
+                WHERE ingested_at IS NULL
+                   OR ingested_at = ''
+                   OR ingested_at NOT LIKE '____-__-__T__:__:__.______Z'
+                """
+            ).fetchall()
+            fallback_now = format_canonical_utc(datetime.now(UTC))
+            ingested_updates: list[tuple[str, str]] = []
+            for row in rows_to_backfill:
+                current_val = row["ingested_at"]
+                if isinstance(current_val, str) and _CANONICAL_UTC_RE.match(current_val):
+                    continue
+                canonical = self._resolve_backfill_ingested_at(row, fallback_now)
+                ingested_updates.append((canonical, row["ku_id"]))
+
+            if ingested_updates:
+                conn.executemany(
+                    "UPDATE knowledge_units SET ingested_at = ? WHERE ku_id = ?",
+                    ingested_updates,
+                )
+                ingested_backfilled = len(ingested_updates)
+                # Remove potentially stale ku_entity_map rows for updated ku_ids so
+                # they are re-materialized with the canonical ingested_at below.
+                conn.executemany(
+                    "DELETE FROM ku_entity_map WHERE ku_id = ?",
+                    [(ku_id,) for _, ku_id in ingested_updates],
+                )
+
+            missing_map_rows = conn.execute(
+                """
+                SELECT ku_id, entity_ids, ingested_at
+                FROM knowledge_units
+                WHERE entity_ids != '[]'
+                  AND ingested_at IS NOT NULL
+                  AND ku_id NOT IN (SELECT DISTINCT ku_id FROM ku_entity_map)
+                """
+            ).fetchall()
+            map_inserts: list[tuple[str, str, str]] = []
+            for row in missing_map_rows:
+                try:
+                    raw_ids = json.loads(row["entity_ids"])
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(raw_ids, list):
+                    continue
+                seen: set[str] = set()
+                for eid in raw_ids:
+                    if isinstance(eid, str) and eid and eid not in seen:
+                        seen.add(eid)
+                        map_inserts.append((eid, row["ku_id"], row["ingested_at"]))
+
+            if map_inserts:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO ku_entity_map (entity_id, ku_id, ingested_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    map_inserts,
+                )
+                entity_map_inserted = len(map_inserts)
+
+            if own_connection:
+                conn.commit()
+            self._sync_schema_ready = True
+        except Exception:
+            if own_connection:
+                conn.rollback()
+            raise
+        finally:
+            if own_connection:
+                conn.close()
+
+        return {
+            "ingested_at_backfilled": ingested_backfilled,
+            "entity_map_inserted": entity_map_inserted,
+        }
+
+    @staticmethod
+    def _resolve_backfill_ingested_at(row: sqlite3.Row, fallback_now: str) -> str:
+        candidates: list[Any] = [row["updated_at"]]
+        try:
+            payload = json.loads(row["payload"])
+            if isinstance(payload, dict):
+                time_obj = payload.get("time")
+                if isinstance(time_obj, dict):
+                    candidates.append(time_obj.get("extracted_at"))
+        except (TypeError, json.JSONDecodeError):
+            pass
+        candidates.append(row["published_at"])
+        for candidate in candidates:
+            if not candidate or not isinstance(candidate, str):
+                continue
+            try:
+                return format_canonical_utc(candidate)
+            except ValueError:
+                continue
+        return fallback_now
 
     def _ensure_materialized_search_state(self) -> None:
         with self._connect() as connection:
@@ -471,9 +668,18 @@ class KnowledgeUnitRepository(_SQLiteRepository):
                 f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}"
             )
 
-    def save_batch(self, units: list[KnowledgeUnit], connection: sqlite3.Connection | None = None) -> int:
+    def save_batch(
+        self,
+        units: list[KnowledgeUnit],
+        connection: sqlite3.Connection | None = None,
+        *,
+        ingested_at: datetime | str | None = None,
+    ) -> int:
         if not units:
             return 0
+        batch_ingested_at = format_canonical_utc(
+            ingested_at if ingested_at is not None else datetime.now(UTC)
+        )
         rows = [
             (
                 unit.ku_id,
@@ -483,11 +689,12 @@ class KnowledgeUnitRepository(_SQLiteRepository):
                 unit.summary,
                 json.dumps([entity.mention for entity in unit.entities], ensure_ascii=False),
                 json.dumps(
-                    [entity.entity_id for entity in unit.entities if entity.entity_id],
+                    list(dict.fromkeys(entity.entity_id for entity in unit.entities if entity.entity_id)),
                     ensure_ascii=False,
                 ),
                 unit.time.event_time.isoformat() if unit.time.event_time else None,
                 unit.time.published_at.isoformat(),
+                batch_ingested_at,
                 unit.cluster_id,
                 unit.conflict_status,
                 unit.status,
@@ -500,13 +707,15 @@ class KnowledgeUnitRepository(_SQLiteRepository):
         try:
             if own_connection:
                 conn.execute("BEGIN IMMEDIATE")
+            if not self._sync_schema_ready:
+                self.ensure_sync_schema(connection=conn)
             conn.executemany(
                 """
                 INSERT INTO knowledge_units (
                     ku_id, doc_id, unit_kind, unit_type, summary, primary_mentions, entity_ids,
-                    event_time, published_at, cluster_id, conflict_status, status, payload
+                    event_time, published_at, ingested_at, cluster_id, conflict_status, status, payload
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(ku_id) DO UPDATE SET
                     doc_id = excluded.doc_id,
                     unit_kind = excluded.unit_kind,
@@ -516,6 +725,7 @@ class KnowledgeUnitRepository(_SQLiteRepository):
                     entity_ids = excluded.entity_ids,
                     event_time = excluded.event_time,
                     published_at = excluded.published_at,
+                    ingested_at = COALESCE(knowledge_units.ingested_at, excluded.ingested_at),
                     cluster_id = excluded.cluster_id,
                     conflict_status = excluded.conflict_status,
                     status = excluded.status,
@@ -524,6 +734,7 @@ class KnowledgeUnitRepository(_SQLiteRepository):
                 """,
                 rows,
             )
+            self._sync_ku_entity_map_rows(conn, units, batch_ingested_at)
             self._sync_fts_rows(conn, units)
             if own_connection:
                 conn.commit()
@@ -535,6 +746,49 @@ class KnowledgeUnitRepository(_SQLiteRepository):
             if own_connection:
                 conn.close()
         return len(units)
+
+    def _sync_ku_entity_map_rows(
+        self,
+        connection: sqlite3.Connection,
+        units: Sequence[KnowledgeUnit],
+        fallback_ingested_at: str,
+    ) -> None:
+        ku_ids = list(dict.fromkeys(unit.ku_id for unit in units))
+        if not ku_ids:
+            return
+        connection.executemany(
+            "DELETE FROM ku_entity_map WHERE ku_id = ?",
+            [(ku_id,) for ku_id in ku_ids],
+        )
+        persisted_ingested_at: dict[str, str] = {}
+        chunk_size = 500
+        for idx in range(0, len(ku_ids), chunk_size):
+            chunk = ku_ids[idx : idx + chunk_size]
+            placeholders = ", ".join("?" for _ in chunk)
+            fetched = connection.execute(
+                f"SELECT ku_id, ingested_at FROM knowledge_units WHERE ku_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for row in fetched:
+                if row["ingested_at"]:
+                    persisted_ingested_at[row["ku_id"]] = row["ingested_at"]
+
+        insert_rows: list[tuple[str, str, str]] = []
+        for unit in units:
+            ku_ingested_at = persisted_ingested_at.get(unit.ku_id, fallback_ingested_at)
+            seen_entities: set[str] = set()
+            for entity in unit.entities:
+                if entity.entity_id and entity.entity_id not in seen_entities:
+                    seen_entities.add(entity.entity_id)
+                    insert_rows.append((entity.entity_id, unit.ku_id, ku_ingested_at))
+        if insert_rows:
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO ku_entity_map (entity_id, ku_id, ingested_at)
+                VALUES (?, ?, ?)
+                """,
+                insert_rows,
+            )
 
     def _sync_fts_rows(
         self,

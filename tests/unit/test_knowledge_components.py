@@ -1263,6 +1263,66 @@ def test_knowledge_graph_retriever_edge_role_filter_added_to_cypher(tmp_path) ->
     assert "all(r IN rels" not in cypher_plain
 
 
+def test_knowledge_graph_retriever_edge_nature_filter_search_and_path(tmp_path) -> None:
+    """edge_nature must propagate into Cypher for both search() and search_relationship_path()."""
+    db_path = tmp_path / "news.db"
+    entity_repo = EntityRepository(str(db_path))
+    now = datetime(2026, 4, 1, 10, 0, tzinfo=UTC)
+    ent_a = Entity(
+        entity_id="ent_a",
+        entity_type="Company",
+        canonical_name="Company A",
+        aliases=[], identifiers={}, source_ku_ids=["ku_1"],
+        created_at=now, updated_at=now,
+    )
+    ent_b = Entity(
+        entity_id="ent_b",
+        entity_type="Company",
+        canonical_name="Company B",
+        aliases=[], identifiers={}, source_ku_ids=["ku_1"],
+        created_at=now, updated_at=now,
+    )
+    entity_repo.save_batch([ent_a, ent_b])
+
+    session_search = FakeResultSession([])
+    retriever = KnowledgeGraphRetriever(
+        db_path=str(db_path),
+        connection=FakeConnection(session_search),
+        entity_repo=entity_repo,
+        cluster_repo=EventClusterRepository(str(db_path)),
+    )
+    retriever.search(
+        StructuredQuery(
+            intent=IntentType.ENTITY_OVERVIEW,
+            entities=["Company A"],
+            time_range=None,
+            filters=QueryFilters(edge_nature=["action"]),
+            original_query="x",
+            confidence=1.0,
+            hops=2,
+        ),
+        start_entities=[ent_a],
+    )
+    assert "all(r IN rels WHERE r.nature IN $edge_natures)" in session_search.calls[0][0]
+    assert session_search.calls[0][1]["edge_natures"] == ["action"]
+
+    session_path = FakeResultSession([])
+    retriever_path = KnowledgeGraphRetriever(
+        db_path=str(db_path),
+        connection=FakeConnection(session_path),
+        entity_repo=entity_repo,
+        cluster_repo=EventClusterRepository(str(db_path)),
+    )
+    retriever_path.search_relationship_path(
+        entity_a=ent_a,
+        entity_b=ent_b,
+        max_hops=2,
+        edge_nature=["action"],
+    )
+    assert "all(r IN rels WHERE r.nature IN $edge_natures)" in session_path.calls[0][0]
+    assert session_path.calls[0][1]["edge_natures"] == ["action"]
+
+
 def test_knowledge_graph_retriever_fails_open_without_breaking_result_shape(tmp_path) -> None:
     db_path = tmp_path / "news.db"
     entity_repo = EntityRepository(str(db_path))

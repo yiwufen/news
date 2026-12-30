@@ -74,6 +74,11 @@ def _parse_bearer_token(auth_header: str) -> str:
     return ""
 
 
+def _is_protected_path(path: str) -> bool:
+    """Return True if path is covered by MCP/Sync API key auth and rate limiting."""
+    return path.startswith("/mcp") or path.startswith("/api/sync/") or path == "/api/sync"
+
+
 class MCPApiKeyMiddleware:
     """Pure ASGI API Key authentication for MCP endpoints (fail-closed).
 
@@ -93,7 +98,7 @@ class MCPApiKeyMiddleware:
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
-        if path.startswith("/mcp") and self._config.auth_enabled:
+        if _is_protected_path(path) and self._config.auth_enabled:
             token = _parse_bearer_token(_get_header(scope, b"authorization"))
             ok, tenant = self._config.authenticate(token)
             if not ok:
@@ -131,7 +136,7 @@ class MCPRateLimitMiddleware:
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
-        if path.startswith("/mcp") and scope.get("method") in ("POST", "GET", "DELETE"):
+        if _is_protected_path(path) and scope.get("method") in ("POST", "GET", "DELETE"):
             state = scope.get("state") or {}
             caller_id = state.get("caller_id")
             if not isinstance(caller_id, str) or not caller_id.strip():
@@ -179,6 +184,7 @@ def create_server(
     epoch_reader: CorpusEpochReader | None = None,
     singleflight: AsyncSingleflight | None = None,
     bulkhead: BulkheadPool | None = None,
+    limiter: CapacityLimiter | None = None,
 ) -> FastMCP:
     """Create a configured FastMCP server with all tools registered.
 
@@ -218,7 +224,9 @@ def create_server(
     lanes = bulkhead if bulkhead is not None else BulkheadPool()
     configured_threads = env_int("MCP_THREAD_LIMIT", _DEFAULT_THREAD_LIMIT)
     thread_limit = max(configured_threads, lanes.sync_lane_capacity_sum())
-    limiter: CapacityLimiter = CapacityLimiter(thread_limit)
+    thread_limiter: CapacityLimiter = (
+        limiter if limiter is not None else CapacityLimiter(thread_limit)
+    )
     res_cache = cache if cache is not None else VersionedByteLRUCache(
         max_bytes=env_int("MCP_CACHE_MAX_BYTES", 32 * 1024 * 1024, minimum=1024),
         max_entries=env_int("MCP_CACHE_MAX_ENTRIES", 1024),
@@ -243,6 +251,8 @@ def create_server(
         edge_role: list[str] | None = None,
         edge_scope: list[str] | None = None,
         top_k: int = 20,
+        edge_nature: list[str] | None = None,
+        query: str | None = None,
     ) -> dict[str, Any]:
         """从金融知识库中检索实体、事件和关系。支持6种查询意图，返回知识单元、实体画像、事件聚类和图谱概览。
 
@@ -319,10 +329,22 @@ def create_server(
                 "corporate"（公司自身的事）、"environment"（外部环境的事）。
                 不传 = 不剪枝（默认）。
             top_k: 返回的最大知识单元数量。默认 20，必须在 1-100 范围内（越界返回错误）。
+            edge_nature: 多跳遍历时按 INVOLVED_IN 边的事件性质剪枝。可选值：
+                "action"（实质行为事件）、"reaction"（股价/评级/市场反应）。
+                不传 = 不剪枝（默认）。
+            query: 可选的独立语义检索词（最多 500 字符），用于主题检索（如 entities=[] 时）
+                或在实体检索时提供更精准的语义重排信号；不传时默认回退到 entities 拼接。
         """
         from src.graph.knowledge_retrieval import MAX_HOPS
         from src.orchestration.graph import run_pipeline
-        from src.schemas.enums import UnitType, is_known_unit_type, normalize_unit_type
+        from src.schemas.enums import (
+            EDGE_NATURES,
+            EDGE_ROLES,
+            EDGE_SCOPES,
+            UnitType,
+            is_known_unit_type,
+            normalize_unit_type,
+        )
 
         # Cheap validation on the event loop before occupying a worker thread.
         # 每个枚举/范围参数都返回可读错误并附合法值，让调用方 agent 能自我修正；
@@ -385,11 +407,50 @@ def create_server(
             if edge_role
             else None
         ) or None
+        if norm_edge_role:
+            unknown_roles = [r for r in norm_edge_role if r not in EDGE_ROLES]
+            if unknown_roles:
+                return {
+                    "error": (
+                        f"Unknown edge_role values: {unknown_roles}. "
+                        f"Valid values: {', '.join(EDGE_ROLES)}"
+                    )
+                }
+
         norm_edge_scope = (
             sorted({s.strip() for s in edge_scope if s and s.strip()})
             if edge_scope
             else None
         ) or None
+        if norm_edge_scope:
+            unknown_scopes = [s for s in norm_edge_scope if s not in EDGE_SCOPES]
+            if unknown_scopes:
+                return {
+                    "error": (
+                        f"Unknown edge_scope values: {unknown_scopes}. "
+                        f"Valid values: {', '.join(EDGE_SCOPES)}"
+                    )
+                }
+
+        norm_edge_nature = (
+            sorted({n.strip() for n in edge_nature if n and n.strip()})
+            if edge_nature
+            else None
+        ) or None
+        if norm_edge_nature:
+            unknown_natures = [n for n in norm_edge_nature if n not in EDGE_NATURES]
+            if unknown_natures:
+                return {
+                    "error": (
+                        f"Unknown edge_nature values: {unknown_natures}. "
+                        f"Valid values: {', '.join(EDGE_NATURES)}"
+                    )
+                }
+
+        norm_query = query.strip() if query and query.strip() else None
+        if norm_query is not None and len(norm_query) > 500:
+            return {"error": "query must be at most 500 characters"}
+
         norm_time_range_str = (
             f"{parsed_time_range[0]}:{parsed_time_range[1]}"
             if parsed_time_range is not None
@@ -405,6 +466,8 @@ def create_server(
             target_entity=norm_target,
             edge_role=norm_edge_role,
             edge_scope=norm_edge_scope,
+            edge_nature=norm_edge_nature,
+            original_query=norm_query,
         )
 
         cache_key = canonical_cache_key(
@@ -418,6 +481,8 @@ def create_server(
                 "hops": hops,
                 "edge_role": norm_edge_role,
                 "edge_scope": norm_edge_scope,
+                "edge_nature": norm_edge_nature,
+                "query": norm_query,
                 "top_k": top_k,
             },
         )
@@ -440,7 +505,7 @@ def create_server(
                         hops=hops,
                         db_path=db_path,
                     ).to_dict(),
-                    limiter=limiter,
+                    limiter=thread_limiter,
                 )
             obs = get_request_observability()
             is_deg = bool(obs and obs.get("degraded"))
@@ -512,7 +577,7 @@ def create_server(
             async with lanes.acquire("fast"):
                 result = await run_sync_in_thread(
                     lambda: _expand(cluster_ids=norm_cluster_ids, db_path=db_path),
-                    limiter=limiter,
+                    limiter=thread_limiter,
                 )
             obs = get_request_observability()
             is_deg = bool(obs and obs.get("degraded"))

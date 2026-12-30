@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "description": "Shared canonical contract between news (upstream KG & marketdata MCP) and downstream consumers (e.g. fin-trace).",
   "event_types": [
     "financial_performance",
@@ -52,6 +52,10 @@
     "corporate",
     "environment"
   ],
+  "edge_natures": [
+    "action",
+    "reaction"
+  ],
   "direct_edge_types": [
     "OWNERSHIP",
     "GOVERNANCE",
@@ -74,6 +78,7 @@
     "hops_max": 5,
     "top_k_min": 1,
     "top_k_max": 100,
+    "query_max_length": 500,
     "time_range_format": "YYYY-MM-DD:YYYY-MM-DD",
     "quotes_max_symbols": 50,
     "history_max_limit": 500
@@ -81,5 +86,47 @@
   "error_payload": {
     "transport_is_error": false,
     "field": "error"
+  },
+  "sync_api": {
+    "base_path": "/api/sync/v1",
+    "endpoints": {
+      "entity_events": "GET /api/sync/v1/entities/{entity_id}/events",
+      "events_feed": "GET /api/sync/v1/events/feed",
+      "entity_relations": "GET /api/sync/v1/entities/{entity_id}/relations"
+    },
+    "cursor_format": "base64url_json_v1",
+    "cursor_sort_order": [
+      "ingested_at:asc",
+      "ku_id:asc"
+    ],
+    "relation_directions": [
+      "both",
+      "outgoing",
+      "incoming"
+    ],
+    "limits": {
+      "events_limit_min": 1,
+      "events_limit_default": 100,
+      "events_limit_max": 200,
+      "feed_max_entity_ids": 100,
+      "relations_limit_min": 1,
+      "relations_limit_default": 100,
+      "relations_limit_max": 500
+    },
+    "error_codes": [
+      "INVALID_CURSOR",
+      "INVALID_TIME_RANGE",
+      "INVALID_EVENT_TYPE",
+      "INVALID_RELATION_TYPE",
+      "TOO_MANY_ENTITIES",
+      "ENTITY_NOT_FOUND",
+      "VALIDATION_ERROR",
+      "UNAUTHORIZED",
+      "RATE_LIMITED",
+      "LANE_OVERLOADED",
+      "GRAPH_UNAVAILABLE",
+      "STORAGE_UNAVAILABLE",
+      "INTERNAL_ERROR"
+    ]
   }
 }

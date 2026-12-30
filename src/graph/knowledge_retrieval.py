@@ -86,12 +86,16 @@ def _build_edge_filter_clauses(
     params: dict[str, Any] = {}
     roles = structured_query.filters.edge_role
     scopes = structured_query.filters.edge_scope
+    natures = structured_query.filters.edge_nature
     if roles:
         fragments.append("all(r IN rels WHERE r.role IN $edge_roles)")
         params["edge_roles"] = roles
     if scopes:
         fragments.append("all(r IN rels WHERE r.scope IN $edge_scopes)")
         params["edge_scopes"] = scopes
+    if natures:
+        fragments.append("all(r IN rels WHERE r.nature IN $edge_natures)")
+        params["edge_natures"] = natures
     if not fragments:
         return ("", {})
     return (" AND " + " AND ".join(fragments), params)
@@ -742,13 +746,14 @@ class KnowledgeGraphRetriever:
         max_hops: int = 3,
         edge_role: list[str] | None = None,
         edge_scope: list[str] | None = None,
+        edge_nature: list[str] | None = None,
     ) -> GraphRetrievalResult:
         """Find all paths between two entities in the bipartite graph.
 
         Returns paths connecting entity_a to entity_b within max_hops Entity-to-Entity distance.
         Each path alternates between Entity and EventCluster nodes.
 
-        ``edge_role`` / ``edge_scope`` are optional INVOLVED_IN pruning filters
+        ``edge_role`` / ``edge_scope`` / ``edge_nature`` are optional INVOLVED_IN pruning filters
         (default None = no pruning, behavior unchanged).
         """
         if entity_a.entity_id == entity_b.entity_id:
@@ -770,6 +775,9 @@ class KnowledgeGraphRetriever:
         if edge_scope:
             fragments.append("all(r IN rels WHERE r.scope IN $edge_scopes)")
             edge_params["edge_scopes"] = edge_scope
+        if edge_nature:
+            fragments.append("all(r IN rels WHERE r.nature IN $edge_natures)")
+            edge_params["edge_natures"] = edge_nature
         edge_filter = (" AND " + " AND ".join(fragments)) if fragments else ""
 
         try:

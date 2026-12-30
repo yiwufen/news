@@ -8,10 +8,34 @@ from pathlib import Path
 from src.graph.knowledge_retrieval import MAX_HOPS
 from src.mcp_server import create_server
 from src.paths import PROJECT_ROOT
-from src.schemas.enums import UnitType, _RELATION_TYPE_TO_DIRECT_EDGE
+from src.schemas.enums import (
+    DIRECT_EDGE_TYPES,
+    EDGE_NATURES,
+    EDGE_ROLES,
+    EDGE_SCOPES,
+    UnitType,
+    _RELATION_TYPE_TO_DIRECT_EDGE,
+)
 from src.schemas.query import IntentType
+from src.sync_api import (
+    CURSOR_FORMAT,
+    CURSOR_SORT_ORDER,
+    EVENTS_LIMIT_DEFAULT,
+    EVENTS_LIMIT_MAX,
+    EVENTS_LIMIT_MIN,
+    FEED_MAX_ENTITY_IDS,
+    RELATION_DIRECTIONS,
+    RELATIONS_LIMIT_DEFAULT,
+    RELATIONS_LIMIT_MAX,
+    RELATIONS_LIMIT_MIN,
+    SYNC_API_BASE_PATH,
+    SYNC_ENDPOINTS,
+    SYNC_ERROR_CODES,
+    create_sync_app,
+)
 
 CONTRACT_PATH = PROJECT_ROOT / "contracts" / "v1" / "kg-contract.json"
+SYNC_OPENAPI_PATH = PROJECT_ROOT / "contracts" / "v1" / "sync-openapi.json"
 
 
 def _load_contract() -> dict:
@@ -70,3 +94,39 @@ def test_mcp_tools_match_registered_server_tools() -> None:
     registered = {tool.name for tool in server._tool_manager.list_tools()}
 
     assert declared == registered
+
+
+def test_edge_enums_match_code_constants() -> None:
+    contract = _load_contract()
+    assert tuple(contract["edge_roles"]) == EDGE_ROLES
+    assert tuple(contract["edge_scopes"]) == EDGE_SCOPES
+    assert tuple(contract["edge_natures"]) == EDGE_NATURES
+    assert tuple(contract["direct_edge_types"]) == DIRECT_EDGE_TYPES
+    assert contract["limits"]["query_max_length"] == 500
+
+
+def test_sync_api_contract_matches_constants() -> None:
+    contract = _load_contract()
+    sync = contract["sync_api"]
+    assert sync["base_path"] == SYNC_API_BASE_PATH
+    assert sync["endpoints"] == SYNC_ENDPOINTS
+    assert sync["cursor_format"] == CURSOR_FORMAT
+    assert tuple(sync["cursor_sort_order"]) == CURSOR_SORT_ORDER
+    assert tuple(sync["relation_directions"]) == RELATION_DIRECTIONS
+    assert tuple(sync["error_codes"]) == SYNC_ERROR_CODES
+    assert sync["limits"] == {
+        "events_limit_min": EVENTS_LIMIT_MIN,
+        "events_limit_default": EVENTS_LIMIT_DEFAULT,
+        "events_limit_max": EVENTS_LIMIT_MAX,
+        "feed_max_entity_ids": FEED_MAX_ENTITY_IDS,
+        "relations_limit_min": RELATIONS_LIMIT_MIN,
+        "relations_limit_default": RELATIONS_LIMIT_DEFAULT,
+        "relations_limit_max": RELATIONS_LIMIT_MAX,
+    }
+
+
+def test_sync_openapi_snapshot_matches_live_schema() -> None:
+    assert SYNC_OPENAPI_PATH.exists(), f"Missing OpenAPI snapshot: {SYNC_OPENAPI_PATH}"
+    snapshot = json.loads(SYNC_OPENAPI_PATH.read_text(encoding="utf-8"))
+    live = create_sync_app(ensure_schema=False).openapi()
+    assert snapshot == live

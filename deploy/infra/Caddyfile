@@ -36,6 +36,10 @@ http://kg.yiyiyiwufeng.cn {
         reverse_proxy knowledge-admin:8001
     }
 
+    handle /api/sync/v1* {
+        reverse_proxy knowledge-mcp:8000
+    }
+
     handle /mcp* {
         reverse_proxy knowledge-mcp:8000 {
             flush_interval -1
@@ -75,6 +79,10 @@ http://kg.yiyiyiwufeng.cn {
 
     handle /openapi.json {
         reverse_proxy knowledge-admin:8001
+    }
+
+    handle /api/sync/v1* {
+        reverse_proxy knowledge-mcp:8000
     }
 
     handle /mcp* {

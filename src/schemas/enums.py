@@ -450,6 +450,11 @@ def reclassify_legacy_unit_type(old: str) -> tuple[UnitType, bool]:
 # the company scope. See docs/graph_edge_design.md §2.1.
 _CORPORATE_ENTITY_TYPES: frozenset[str] = frozenset({"Company", "Product"})
 
+EDGE_ROLES: tuple[str, ...] = ("subject", "object")
+EDGE_SCOPES: tuple[str, ...] = ("corporate", "environment")
+EDGE_NATURES: tuple[str, ...] = ("action", "reaction")
+DIRECT_EDGE_TYPES: tuple[str, ...] = ("OWNERSHIP", "GOVERNANCE", "COMMERCIAL", "RISK")
+
 
 def derive_edge_scope(entity_type: str | None) -> str:
     """Classify an INVOLVED_IN edge's scope as ``corporate`` or ``environment``.
