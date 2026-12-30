@@ -18,7 +18,7 @@ from src.admin.observability import (
     mark_degraded,
     reset_request_observability,
 )
-from src.entities import Entity
+from src.entities import ENTITY_KINDS, Entity
 from src.mcp_resilience import (
     MAX_CALLER_ID_LEN,
     BulkheadPool,
@@ -33,6 +33,11 @@ from src.schemas.enums import (
     normalize_unit_type,
 )
 from src.sync_api.constants import (
+    ENTITY_SEARCH_LIMIT_DEFAULT,
+    ENTITY_SEARCH_LIMIT_MAX,
+    ENTITY_SEARCH_LIMIT_MIN,
+    ENTITY_SEARCH_OFFSET_MAX,
+    ENTITY_SEARCH_QUERY_MAX_LEN,
     EVENTS_LIMIT_DEFAULT,
     EVENTS_LIMIT_MAX,
     EVENTS_LIMIT_MIN,
@@ -48,10 +53,15 @@ from src.sync_api.cursor import (
     parse_sync_time_bound,
 )
 from src.sync_api.errors import SyncAPIError
-from src.sync_api.repository import SyncEventRepository, SyncRelationRepository
+from src.sync_api.repository import (
+    SyncEntitySearchRepository,
+    SyncEventRepository,
+    SyncRelationRepository,
+)
 from src.sync_api.schemas import (
     EntityEventsResponse,
     EntityRelationsResponse,
+    EntitySearchResponse,
     EventsFeedResponse,
     SyncEntitySummary,
     SyncErrorResponse,
@@ -66,6 +76,8 @@ def _entity_to_summary(entity: Entity) -> SyncEntitySummary:
     return SyncEntitySummary(
         entity_id=entity.entity_id,
         canonical_name=entity.canonical_name,
+        short_name=entity.short_name,
+        secid=entity.secid,
         entity_type=entity.entity_type,
         aliases=list(entity.aliases),
         identifiers=dict(entity.identifiers),
@@ -193,16 +205,17 @@ def create_sync_app(
     limiter: CapacityLimiter | None = None,
     event_repo: SyncEventRepository | None = None,
     relation_repo: SyncRelationRepository | None = None,
+    entity_search_repo: SyncEntitySearchRepository | None = None,
     ensure_schema: bool = True,
 ) -> FastAPI:
     """Create the FastAPI sub-application mounted at ``/api/sync/v1``."""
 
     app = FastAPI(
         title="Knowledge Sync API",
-        version="1.1.0",
+        version="1.2.0",
         description=(
-            "Deterministic incremental event stream and direct-edge sync plane "
-            "for downstream consumers (e.g. fin-trace)."
+            "Deterministic incremental event stream, direct-edge sync plane, "
+            "and lightweight entity search for downstream consumers (e.g. fin-trace)."
         ),
         docs_url=None,
         redoc_url=None,
@@ -219,6 +232,11 @@ def create_sync_app(
         relation_repo
         if relation_repo is not None
         else SyncRelationRepository(db_path=db_path, entity_repo=ev_repo.entity_repo)
+    )
+    search_repo = (
+        entity_search_repo
+        if entity_search_repo is not None
+        else SyncEntitySearchRepository(db_path=db_path, entity_repo=ev_repo.entity_repo)
     )
 
     @app.middleware("http")
@@ -319,6 +337,89 @@ def create_sync_app(
                     degraded=degraded,
                     stage_ms=stage_ms,
                 )
+
+    @app.get(
+        "/entities/search",
+        response_model=EntitySearchResponse,
+        responses={
+            400: {"model": SyncErrorResponse},
+            401: {"model": SyncErrorResponse},
+            422: {"model": SyncErrorResponse},
+            429: {"model": SyncErrorResponse},
+            503: {"model": SyncErrorResponse},
+        },
+    )
+    async def search_entities(
+        request: Request,
+        q: str = Query(...),
+        entity_type: str | None = Query(default=None),
+        listed_only: bool = Query(default=False),
+        limit: int = Query(
+            default=ENTITY_SEARCH_LIMIT_DEFAULT,
+            ge=ENTITY_SEARCH_LIMIT_MIN,
+            le=ENTITY_SEARCH_LIMIT_MAX,
+        ),
+        offset: int = Query(
+            default=0,
+            ge=0,
+            le=ENTITY_SEARCH_OFFSET_MAX,
+        ),
+    ) -> Any:
+        clean_q = q.strip()
+        if not clean_q or len(clean_q) > ENTITY_SEARCH_QUERY_MAX_LEN:
+            raise SyncAPIError(
+                status_code=400,
+                code="INVALID_QUERY",
+                detail=(
+                    f"Query 'q' must be 1..{ENTITY_SEARCH_QUERY_MAX_LEN} non-whitespace characters"
+                ),
+            )
+
+        clean_entity_type: str | None = None
+        if entity_type is not None:
+            stripped_type = entity_type.strip()
+            if stripped_type not in ENTITY_KINDS:
+                raise SyncAPIError(
+                    status_code=400,
+                    code="INVALID_ENTITY_TYPE",
+                    detail=(
+                        f"Unknown entity_type: {entity_type!r}. "
+                        f"Valid values: {', '.join(ENTITY_KINDS)}"
+                    ),
+                )
+            clean_entity_type = stripped_type
+
+        def _query() -> tuple[list[Any], int, bool, int]:
+            items, total, has_more = search_repo.search_entities(
+                clean_q,
+                entity_type=clean_entity_type,
+                listed_only=listed_only,
+                limit=limit,
+                offset=offset,
+            )
+            corpus_version = _read_corpus_version(epochs)
+            return items, total, has_more, corpus_version
+
+        outcome = await _run_tracked(
+            request,
+            tool_name="sync:entity_search",
+            entity_count=1,
+            fn=_query,
+        )
+        if isinstance(outcome, JSONResponse):
+            return outcome
+
+        items, total, has_more, corpus_version = outcome
+        return EntitySearchResponse(
+            query=clean_q,
+            items=items,
+            count=len(items),
+            total=total,
+            limit=limit,
+            offset=offset,
+            has_more=has_more,
+            corpus_version=corpus_version,
+        )
 
     @app.get(
         "/entities/{entity_id}/events",

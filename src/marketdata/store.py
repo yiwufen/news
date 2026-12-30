@@ -213,6 +213,25 @@ class MarketStore:
             row = conn.execute("SELECT COUNT(*) FROM instruments").fetchone()
         return int(row[0]) if row else 0
 
+    def list_instruments(
+        self, *, asset_type: str | None = None
+    ) -> list[Instrument]:
+        """返回本地主数据列表（按 market, secid 确定性排序）。"""
+        with self._conn() as conn:
+            if asset_type is not None:
+                rows = conn.execute(
+                    "SELECT secid, symbol, market, name, pinyin, asset_type"
+                    " FROM instruments WHERE asset_type = ?"
+                    " ORDER BY market ASC, secid ASC",
+                    (asset_type,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT secid, symbol, market, name, pinyin, asset_type"
+                    " FROM instruments ORDER BY market ASC, secid ASC"
+                ).fetchall()
+        return [_row_to_instrument(r) for r in rows]
+
     # ------------------------------------------------------------------
     # quote_snapshot
     # ------------------------------------------------------------------

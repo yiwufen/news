@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Literal, cast
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from src.entity_master import EntityMasterIndex
     from src.retrieval.embedding import EmbeddingProvider
     from src.pipeline.circuit_breaker import CircuitBreaker
 
@@ -328,6 +329,8 @@ class Entity(BaseModel):
     entity_id: str = Field(default_factory=lambda: f"ent_{uuid4().hex[:12]}")
     entity_type: EntityKind | None = None
     canonical_name: str
+    short_name: str | None = None
+    secid: str | None = None
     aliases: list[str] = Field(default_factory=list)
     identifiers: dict[str, str] = Field(default_factory=dict)
     description: str | None = None
@@ -440,6 +443,7 @@ class EntityRepository:
     _CROSS_LINGUAL_ALIASES: dict[str, str] = {
         "byd": "比亚迪",
         "byd company": "比亚迪",
+        "boe": "京东方",
         "catl": "宁德时代",
         "xiaomi": "小米集团",
         "tencent": "腾讯控股",
@@ -470,10 +474,19 @@ class EntityRepository:
         "haier": "海尔智家",
         "foxconn": "富士康",
         "tsmc": "台积电",
+        "tsm": "台积电",
         "samsung": "三星",
         "tesla": "特斯拉",
         "tesla inc": "特斯拉",
         "tesla motors": "特斯拉",
+        "tsla": "特斯拉",
+        "nvidia": "英伟达",
+        "nvda": "英伟达",
+        "apple": "苹果",
+        "apple inc": "苹果",
+        "aapl": "苹果",
+        "microsoft": "微软",
+        "msft": "微软",
         "imf": "国际货币基金组织",
         "international monetary fund": "国际货币基金组织",
         "oppo": "欧珀",
@@ -483,12 +496,14 @@ class EntityRepository:
     def __init__(self, db_path: str = "data/news.db"):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._master_schema_ready: bool = False
         self._init_table()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, write: bool = False) -> sqlite3.Connection:
         connection = sqlite3.connect(self.db_path)
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
+        if write:
+            connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA busy_timeout=5000")
         return connection
 
@@ -509,7 +524,29 @@ class EntityRepository:
             )
 
     def _init_table(self) -> None:
-        with self._connect() as connection:
+        """Initialize schema for fresh databases; inspect existing databases read-only.
+
+        Existing databases (including frozen ``eval_snapshot.db``) are never
+        mutated with DDL on construction. Use :meth:`ensure_master_schema` or
+        write paths (:meth:`save_batch`) to lazily apply schema upgrades.
+        """
+        with self._connect(write=False) as connection:
+            has_entities = (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entities'"
+                ).fetchone()
+                is not None
+            )
+            if has_entities:
+                columns = {
+                    row["name"]
+                    for row in connection.execute("PRAGMA table_info(entities)").fetchall()
+                }
+                self._master_schema_ready = {"short_name", "secid"} <= columns
+                return
+
+        with self._connect(write=True) as connection:
+
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS entities (
@@ -518,16 +555,30 @@ class EntityRepository:
                     entity_type TEXT NOT NULL DEFAULT '',
                     primary_identifier TEXT,
                     updated_at TEXT NOT NULL,
-                    payload TEXT NOT NULL
+                    payload TEXT NOT NULL,
+                    normalized_name TEXT,
+                    short_name TEXT,
+                    secid TEXT
                 )
                 """
             )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_entities_name ON entities(canonical_name)"
             )
-            self._ensure_column(connection, "entities", "normalized_name", "TEXT")
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_entities_norm_name ON entities(normalized_name)"
+            )
+            connection.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_entities_secid_unique
+                ON entities(secid) WHERE secid IS NOT NULL AND secid != ''
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_entities_short_name ON entities(short_name)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_entities_type_secid ON entities(entity_type, secid)"
             )
             connection.execute(
                 """
@@ -555,46 +606,155 @@ class EntityRepository:
                 "CREATE INDEX IF NOT EXISTS idx_entity_identifiers_lookup ON entity_identifiers(identifier_key, identifier_value, entity_id)"
             )
             connection.commit()
+            self._master_schema_ready = True
+
+    def ensure_master_schema(
+        self, connection: sqlite3.Connection | None = None
+    ) -> dict[str, int]:
+        """Idempotently add ``short_name`` / ``secid`` columns, indexes, and backfill nulls."""
+        conn = connection or self._connect(write=True)
+        own_connection = connection is None
+        columns_added = 0
+        rows_backfilled = 0
+        try:
+            if own_connection:
+                conn.execute("BEGIN IMMEDIATE")
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(entities)").fetchall()
+            }
+            if "normalized_name" not in existing_cols:
+                conn.execute("ALTER TABLE entities ADD COLUMN normalized_name TEXT")
+                columns_added += 1
+            if "short_name" not in existing_cols:
+                conn.execute("ALTER TABLE entities ADD COLUMN short_name TEXT")
+                columns_added += 1
+            if "secid" not in existing_cols:
+                conn.execute("ALTER TABLE entities ADD COLUMN secid TEXT")
+                columns_added += 1
+
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_entities_secid_unique
+                ON entities(secid) WHERE secid IS NOT NULL AND secid != ''
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_entities_short_name ON entities(short_name)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_entities_type_secid ON entities(entity_type, secid)"
+            )
+
+            # Backfill column values from payload JSON where columns are NULL
+            rows = conn.execute(
+                "SELECT entity_id, payload, short_name, secid FROM entities"
+                " WHERE short_name IS NULL OR secid IS NULL"
+            ).fetchall()
+            seen_secids: set[str] = {
+                row["secid"]
+                for row in conn.execute(
+                    "SELECT secid FROM entities WHERE secid IS NOT NULL AND secid != ''"
+                ).fetchall()
+            }
+            for row in rows:
+                try:
+                    data = json.loads(row["payload"])
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                p_short = data.get("short_name")
+                p_secid = data.get("secid")
+                new_short = row["short_name"] if row["short_name"] is not None else p_short
+                new_secid = row["secid"]
+                if new_secid is None and p_secid and p_secid not in seen_secids:
+                    new_secid = p_secid
+                    seen_secids.add(p_secid)
+                if new_short != row["short_name"] or new_secid != row["secid"]:
+                    conn.execute(
+                        "UPDATE entities SET short_name = ?, secid = ? WHERE entity_id = ?",
+                        (new_short, new_secid, row["entity_id"]),
+                    )
+                    rows_backfilled += 1
+
+            if own_connection:
+                conn.commit()
+            self._master_schema_ready = True
+        except Exception:
+            if own_connection:
+                conn.rollback()
+            raise
+        finally:
+            if own_connection:
+                conn.close()
+        return {
+            "columns_added": columns_added,
+            "rows_backfilled": rows_backfilled,
+        }
 
     def save_batch(self, entities: list[Entity], connection: sqlite3.Connection | None = None) -> int:
         if not entities:
             return 0
+        from src.entity_master import extract_stock_core_name
+
+        # Guard against duplicate secids within the same batch
+        batch_secids: set[str] = set()
+        sanitized: list[Entity] = []
+        for entity in entities:
+            if entity.secid:
+                if entity.secid in batch_secids:
+                    logger.warning(
+                        "Duplicate secid %s in save_batch for %s (%s); clearing duplicate secid",
+                        entity.secid,
+                        entity.entity_id,
+                        entity.canonical_name,
+                    )
+                    entity = entity.model_copy(update={"secid": None})
+                else:
+                    batch_secids.add(entity.secid)
+            sanitized.append(entity)
+
         rows = [
             (
                 entity.entity_id,
                 entity.canonical_name,
                 entity.entity_type or "",
-                next(iter(entity.identifiers.values()), None),
+                entity.secid or next(iter(entity.identifiers.values()), None),
                 entity.updated_at.isoformat(),
                 json.dumps(entity.model_dump(mode="json"), ensure_ascii=False),
                 normalize_entity_name(entity.canonical_name),
+                entity.short_name,
+                entity.secid,
             )
-            for entity in entities
+            for entity in sanitized
         ]
-        conn = connection or self._connect()
+        conn = connection or self._connect(write=True)
         own_connection = connection is None
         try:
             if own_connection:
                 conn.execute("BEGIN IMMEDIATE")
+            if not self._master_schema_ready:
+                self.ensure_master_schema(connection=conn)
             conn.executemany(
                 """
                 INSERT INTO entities (
                     entity_id, canonical_name, entity_type, primary_identifier,
-                    updated_at, payload, normalized_name
+                    updated_at, payload, normalized_name, short_name, secid
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(entity_id) DO UPDATE SET
                     canonical_name = excluded.canonical_name,
                     entity_type = excluded.entity_type,
                     primary_identifier = excluded.primary_identifier,
                     updated_at = excluded.updated_at,
                     payload = excluded.payload,
-                    normalized_name = excluded.normalized_name
+                    normalized_name = excluded.normalized_name,
+                    short_name = excluded.short_name,
+                    secid = excluded.secid
                 """,
                 rows,
             )
             # Maintain alias and identifier index tables
-            entity_ids = [entity.entity_id for entity in entities]
+            entity_ids = [entity.entity_id for entity in sanitized]
             placeholders = ", ".join("?" for _ in entity_ids)
             conn.execute(
                 f"DELETE FROM entity_aliases WHERE entity_id IN ({placeholders})",
@@ -606,12 +766,19 @@ class EntityRepository:
             )
             alias_rows: list[tuple[str, str]] = []
             ident_rows: list[tuple[str, str, str]] = []
-            for entity in entities:
+            for entity in sanitized:
                 norm_name = normalize_entity_name(entity.canonical_name)
                 for alias in entity.aliases:
                     norm_alias = normalize_entity_name(alias)
                     if norm_alias and norm_alias != norm_name:
                         alias_rows.append((entity.entity_id, norm_alias))
+                if entity.short_name:
+                    for variant in (
+                        normalize_entity_name(entity.short_name),
+                        extract_stock_core_name(entity.short_name),
+                    ):
+                        if variant and len(variant) >= 2 and variant != norm_name:
+                            alias_rows.append((entity.entity_id, variant))
                 for key, value in entity.identifiers.items():
                     ident_rows.append((entity.entity_id, key, value))
             if alias_rows:
@@ -633,7 +800,7 @@ class EntityRepository:
         finally:
             if own_connection:
                 conn.close()
-        return len(entities)
+        return len(sanitized)
 
     def get_all(self) -> list[Entity]:
         with self._connect() as connection:
@@ -756,7 +923,28 @@ class EntityRepository:
                     result.append(e)
         return result
 
+    def get_by_secid(self, secid: str) -> Entity | None:
+        if not secid or not self._master_schema_ready:
+            return None
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT payload FROM entities WHERE secid = ?", (secid,)
+            ).fetchone()
+        return Entity.model_validate(json.loads(row["payload"])) if row else None
+
+    def get_by_short_name(self, short_name: str) -> list[Entity]:
+        if not short_name or not self._master_schema_ready:
+            return []
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM entities WHERE short_name = ?",
+                (short_name,),
+            ).fetchall()
+        return [Entity.model_validate(json.loads(row["payload"])) for row in rows]
+
     def find_by_names(self, query_names: Iterable[str]) -> list[Entity]:
+        from src.entity_master import clean_stock_short_name, extract_stock_core_name, parse_security_code
+
         names = [name for name in query_names if name.strip()]
         if not names:
             return []
@@ -764,48 +952,77 @@ class EntityRepository:
         matched: list[Entity] = []
         matched_ids: set[str] = set()
 
+        def _prioritize_listed(candidates: list[Entity]) -> list[Entity]:
+            # Stable sort: listed entities (secid is not None) first; preserves
+            # original order when none are anchored (zero regression on legacy DBs).
+            if not any(e.secid is not None for e in candidates):
+                return candidates
+            return sorted(candidates, key=lambda e: 0 if e.secid is not None else 1)
+
         for query_name in names:
+            q_clean = clean_stock_short_name(query_name)
             q_lower = query_name.strip().lower()
 
-            # Layer 1: standard name matching via normalized_name/alias index
+            # Layer 0: exact secid / short_name match when master schema is available
             layer1_match: Entity | None = None
-            query_variants = list(build_entity_name_variants(query_name))
-            norm_candidates = self._entities_by_normalized_names_and_aliases(
-                query_variants,
-            )
-            for entity in norm_candidates:
-                if entity.entity_id in matched_ids:
-                    continue
-                if entity_matches_query_name(
-                    [entity.canonical_name, *entity.aliases],
-                    query_name,
-                ):
-                    layer1_match = entity
-                    break
+            if self._master_schema_ready:
+                parsed_secid = parse_security_code(query_name)
+                if parsed_secid:
+                    by_secid = self.get_by_secid(parsed_secid)
+                    if by_secid is not None and by_secid.entity_id not in matched_ids:
+                        layer1_match = by_secid
+                if layer1_match is None and q_clean:
+                    by_short = _prioritize_listed(self.get_by_short_name(q_clean))
+                    for entity in by_short:
+                        if entity.entity_id not in matched_ids:
+                            layer1_match = entity
+                            break
+
+            # Layer 1: standard name matching via normalized_name/alias index
+            if layer1_match is None:
+                query_variants = list(build_entity_name_variants(query_name))
+                core_variant = extract_stock_core_name(query_name)
+                if core_variant and core_variant not in query_variants:
+                    query_variants.append(core_variant)
+                norm_candidates = _prioritize_listed(
+                    self._entities_by_normalized_names_and_aliases(query_variants)
+                )
+                for entity in norm_candidates:
+                    if entity.entity_id in matched_ids:
+                        continue
+                    candidate_names = [entity.canonical_name, *entity.aliases]
+                    if entity.short_name:
+                        candidate_names.append(entity.short_name)
+                        sn_core = extract_stock_core_name(entity.short_name)
+                        if sn_core:
+                            candidate_names.append(sn_core)
+                    if entity_matches_query_name(candidate_names, query_name):
+                        layer1_match = entity
+                        break
 
             # Layer 2: cross-lingual alias → resolve to Chinese name → match
             chinese_name = self._CROSS_LINGUAL_ALIASES.get(q_lower)
             if chinese_name:
                 chinese_variants = list(build_entity_name_variants(chinese_name))
-                cross_candidates = self._entities_by_normalized_names_and_aliases(
-                    chinese_variants,
+                cross_candidates = _prioritize_listed(
+                    self._entities_by_normalized_names_and_aliases(chinese_variants)
                 )
                 for entity in cross_candidates:
                     if entity.entity_id in matched_ids:
                         continue
-                    if entity_matches_query_name(
-                        [entity.canonical_name, *entity.aliases],
-                        chinese_name,
-                    ):
+                    candidate_names = [entity.canonical_name, *entity.aliases]
+                    if entity.short_name:
+                        candidate_names.append(entity.short_name)
+                    if entity_matches_query_name(candidate_names, chinese_name):
                         matched.append(entity)
                         matched_ids.add(entity.entity_id)
 
-            if layer1_match is not None:
+            if layer1_match is not None and layer1_match.entity_id not in matched_ids:
                 matched.append(layer1_match)
                 matched_ids.add(layer1_match.entity_id)
 
             # Layer 3: identifier reverse lookup (ticker, ISIN, etc.)
-            entity_by_id = self._entities_by_identifier_value(q_lower)
+            entity_by_id = _prioritize_listed(self._entities_by_identifier_value(q_lower))
             for e in entity_by_id:
                 if e.entity_id not in matched_ids:
                     matched.append(e)
@@ -816,15 +1033,15 @@ class EntityRepository:
             if layer1_match is None and len(q_lower) <= 3:
                 contained = self._entities_by_normalized_prefix(q_lower)
                 best_contained: Entity | None = None
-                best_ku_count = -1
+                best_key: tuple[int, int] = (-1, -1)
                 for entity in contained:
                     if entity.entity_id in matched_ids:
                         continue
                     norm = normalize_entity_name(entity.canonical_name)
                     if q_lower in norm and len(norm) > len(q_lower):
-                        ku_count = len(entity.source_ku_ids)
-                        if ku_count > best_ku_count:
-                            best_ku_count = ku_count
+                        cand_key = (1 if entity.secid is not None else 0, len(entity.source_ku_ids))
+                        if cand_key > best_key:
+                            best_key = cand_key
                             best_contained = entity
                 if best_contained is not None:
                     matched.append(best_contained)
@@ -839,7 +1056,7 @@ class EntityRepository:
             connection.execute("DELETE FROM entity_aliases WHERE entity_id = ?", (entity_id,))
             connection.execute("DELETE FROM entity_identifiers WHERE entity_id = ?", (entity_id,))
             return cursor.rowcount > 0
-        with self._connect() as conn:
+        with self._connect(write=True) as conn:
             cursor = conn.execute("DELETE FROM entities WHERE entity_id = ?", (entity_id,))
             conn.execute("DELETE FROM entity_aliases WHERE entity_id = ?", (entity_id,))
             conn.execute("DELETE FROM entity_identifiers WHERE entity_id = ?", (entity_id,))
@@ -853,7 +1070,7 @@ class EntityRepository:
 
 
 class EntityResolver:
-    """Conservative entity resolution with optional embedding-based disambiguation."""
+    """Conservative entity resolution with master-data priority and embedding disambiguation."""
 
     def __init__(
         self,
@@ -862,6 +1079,7 @@ class EntityResolver:
         description_generator: Any | None = None,
         alias_generator: Any | None = None,
         circuit_breaker: CircuitBreaker | None = None,
+        master_index: EntityMasterIndex | None = None,
     ):
         self.repository = repository
         self._embedding_provider = embedding_provider
@@ -872,6 +1090,7 @@ class EntityResolver:
         # of silently degrading; the breaker trips after N consecutive failures
         # to stop a cascading outage from producing duplicate entities.
         self._circuit_breaker = circuit_breaker
+        self._master_index = master_index
 
     def resolve_units(
         self,
@@ -893,6 +1112,15 @@ class EntityResolver:
         Used for batch processing where multiple documents share entity context,
         avoiding redundant database loads between documents.
         """
+        from src.entity_master import (
+            _strip_parent_legal_suffix,
+            clean_stock_short_name,
+            extract_stock_core_name,
+            format_ticker_from_secid,
+            is_subsidiary_or_branch_name,
+            lookup_curated_master,
+        )
+
         now = datetime.now(UTC)
         touched_entities: dict[str, Entity] = {}
 
@@ -903,16 +1131,39 @@ class EntityResolver:
         }
 
         # Build inverted indexes for O(1) exact-match lookups
-        name_index: dict[str, list[str]] = {}   # normalized_canonical → [entity_id, ...]
-        alias_index: dict[str, list[str]] = {}   # normalized_alias → [entity_id, ...]
-        for eid, e in entities_cache.items():
-            nk = norm_cache[eid]
-            if nk:
+        name_index: dict[str, list[str]] = {}        # normalized_canonical → [entity_id, ...]
+        alias_index: dict[str, list[str]] = {}       # normalized_alias → [entity_id, ...]
+        secid_index: dict[str, str] = {}             # secid → entity_id
+        short_name_index: dict[str, list[str]] = {}  # normalized_short_name → [entity_id, ...]
+        legal_core_index: dict[str, list[str]] = {}  # legal-suffix-stripped canonical → [entity_id, ...]
+
+        def _index_entity(ent: Entity) -> None:
+            eid = ent.entity_id
+            nk = normalize_entity_name(ent.canonical_name)
+            norm_cache[eid] = nk
+            if nk and eid not in name_index.get(nk, ()):
                 name_index.setdefault(nk, []).append(eid)
-            for alias in e.aliases:
+            legal_core = normalize_entity_name(
+                _strip_parent_legal_suffix(clean_stock_short_name(ent.canonical_name))
+            )
+            if legal_core and eid not in legal_core_index.get(legal_core, ()):
+                legal_core_index.setdefault(legal_core, []).append(eid)
+            if ent.secid:
+                secid_index[ent.secid] = eid
+            if ent.short_name:
+                for sk in (
+                    normalize_entity_name(ent.short_name),
+                    extract_stock_core_name(ent.short_name),
+                ):
+                    if sk and eid not in short_name_index.get(sk, ()):
+                        short_name_index.setdefault(sk, []).append(eid)
+            for alias in ent.aliases:
                 ak = normalize_entity_name(alias)
-                if ak:
+                if ak and eid not in alias_index.get(ak, ()):
                     alias_index.setdefault(ak, []).append(eid)
+
+        for e in entities_cache.values():
+            _index_entity(e)
 
         for unit in units:
             for entity_ref in unit.entities:
@@ -920,26 +1171,138 @@ class EntityResolver:
                 # resolving immediately so the pipeline can abort the run.
                 if self._circuit_breaker is not None:
                     self._circuit_breaker.check()
-                candidates = self._find_candidates(
-                    entity_ref.mention,
-                    entity_ref.identifiers,
-                    entities_cache,
-                    norm_cache,
-                    name_index,
-                    alias_index,
-                )
-                matched = self._select_match(
-                    candidates,
-                    unit_summary=unit.summary,
-                    unit_evidence=[e.text for e in unit.evidence],
-                )
+
+                matched: Entity | None = None
+                created_new = False
+                ambiguous_master_candidates: list[Entity] = []
+
+                # Stage A: Master-data priority linking (when master_index is available)
+                if self._master_index is not None and not self._master_index.is_empty:
+                    unique_inst, ambig_insts = self._master_index.resolve_mention(
+                        entity_ref.mention,
+                        identifiers=entity_ref.identifiers,
+                        entity_type=entity_ref.entity_type,
+                        cross_lingual_aliases=EntityRepository._CROSS_LINGUAL_ALIASES,
+                    )
+                    if unique_inst is not None:
+                        short = clean_stock_short_name(unique_inst.name)
+                        core = extract_stock_core_name(unique_inst.name)
+                        # A3.1: Already anchored in secid_index
+                        existing_eid = secid_index.get(unique_inst.secid)
+                        if existing_eid and existing_eid in entities_cache:
+                            matched = entities_cache[existing_eid]
+                        else:
+                            # A3.2: Find an unanchored parent entity in cache to anchor in-place
+                            anchor_target: Entity | None = None
+                            probe_keys = [
+                                k for k in dict.fromkeys([
+                                    normalize_entity_name(short),
+                                    core,
+                                ])
+                                if k
+                            ]
+                            for pk in probe_keys:
+                                candidate_eids = list(
+                                    dict.fromkeys(
+                                        short_name_index.get(pk, [])
+                                        + name_index.get(pk, [])
+                                        + legal_core_index.get(pk, [])
+                                        + alias_index.get(pk, [])
+                                    )
+                                )
+                                for eid in candidate_eids:
+                                    cand = entities_cache.get(eid)
+                                    if cand is None or cand.secid is not None:
+                                        continue
+                                    if is_subsidiary_or_branch_name(
+                                        cand.canonical_name,
+                                        core,
+                                        entity_type=cand.entity_type,
+                                        master_short_name=short,
+                                    ):
+                                        continue
+                                    anchor_target = cand
+                                    break
+                                if anchor_target is not None:
+                                    break
+
+                            if anchor_target is not None:
+                                anchor_target.short_name = short
+                                anchor_target.secid = unique_inst.secid
+                                anchor_target.identifiers["secid"] = unique_inst.secid
+                                ticker = format_ticker_from_secid(unique_inst.secid)
+                                if ticker and "ticker" not in anchor_target.identifiers:
+                                    anchor_target.identifiers["ticker"] = ticker
+                                hk_pair = self._master_index.get_hk_pair(unique_inst.secid)
+                                if hk_pair:
+                                    anchor_target.identifiers.setdefault("hk_secid", hk_pair)
+                                if anchor_target.entity_type is None:
+                                    anchor_target.entity_type = "Company"
+                                _index_entity(anchor_target)
+                                matched = anchor_target
+                            else:
+                                # A3.3: Materialize new listed master entity
+                                init_aliases = [short]
+                                if core and core != short.lower():
+                                    init_aliases.append(core)
+                                if (
+                                    is_valid_entity_mention(entity_ref.mention)
+                                    and entity_ref.mention not in init_aliases
+                                    and normalize_entity_name(entity_ref.mention)
+                                    not in {normalize_entity_name(a) for a in init_aliases}
+                                ):
+                                    init_aliases.append(entity_ref.mention)
+                                init_idents = dict(entity_ref.identifiers)
+                                init_idents["secid"] = unique_inst.secid
+                                ticker = format_ticker_from_secid(unique_inst.secid)
+                                if ticker:
+                                    init_idents.setdefault("ticker", ticker)
+                                hk_pair = self._master_index.get_hk_pair(unique_inst.secid)
+                                if hk_pair:
+                                    init_idents.setdefault("hk_secid", hk_pair)
+                                matched = Entity(
+                                    entity_type="Company",
+                                    canonical_name=short,
+                                    short_name=short,
+                                    secid=unique_inst.secid,
+                                    aliases=init_aliases[:_MAX_ALIASES],
+                                    identifiers=init_idents,
+                                    source_ku_ids=[unit.ku_id],
+                                    created_at=now,
+                                    updated_at=now,
+                                )
+                                entities_cache[matched.entity_id] = matched
+                                _index_entity(matched)
+                                created_new = True
+                    elif ambig_insts:
+                        for inst in ambig_insts:
+                            eid = secid_index.get(inst.secid)
+                            if eid and eid in entities_cache:
+                                ambiguous_master_candidates.append(entities_cache[eid])
+
+                # Stage B & C: Open-entity conservative matching & disambiguation
+                if matched is None:
+                    candidates = self._find_candidates(
+                        entity_ref.mention,
+                        entity_ref.identifiers,
+                        entities_cache,
+                        norm_cache,
+                        name_index,
+                        alias_index,
+                        short_name_index=short_name_index,
+                        entity_type=entity_ref.entity_type,
+                        extra_candidates=ambiguous_master_candidates,
+                    )
+                    matched = self._select_match(
+                        candidates,
+                        unit_summary=unit.summary,
+                        unit_evidence=[e.text for e in unit.evidence],
+                    )
+
                 if matched is None:
                     # Write-time dedup guard: log when we are about to create a
                     # new entity whose normalized name already exists in the
-                    # index. _find_candidates consults name_index, so matched
-                    # being None while name_index has the normalized form signals
-                    # a cache/index gap or a resolver regression. Non-blocking —
-                    # surfaces recurrence in logs without changing write semantics.
+                    # index. Non-blocking — surfaces recurrence in logs.
                     norm_mention = normalize_entity_name(entity_ref.mention)
                     if norm_mention and name_index.get(norm_mention):
                         logger.warning(
@@ -951,40 +1314,50 @@ class EntityResolver:
                             len(name_index[norm_mention]),
                             name_index[norm_mention][:5],
                         )
+                    curated = lookup_curated_master(entity_ref.mention)
                     # Use cross-lingual Chinese name as canonical when available
                     cross_lingual_name = EntityRepository._CROSS_LINGUAL_ALIASES.get(
                         entity_ref.mention.strip().lower()
                     )
-                    canonical = cross_lingual_name or entity_ref.mention
-                    initial_aliases = [canonical] if cross_lingual_name else [entity_ref.mention]
-                    if cross_lingual_name and entity_ref.mention not in initial_aliases:
+                    canonical = (
+                        curated.short_name
+                        if curated is not None
+                        else (cross_lingual_name or entity_ref.mention)
+                    )
+                    initial_aliases = (
+                        [canonical]
+                        if (curated is not None or cross_lingual_name)
+                        else [entity_ref.mention]
+                    )
+                    if entity_ref.mention not in initial_aliases:
                         initial_aliases.append(entity_ref.mention)
+
+                    init_idents = dict(entity_ref.identifiers)
+                    short_name_val: str | None = None
+                    if curated is not None:
+                        short_name_val = curated.short_name
+                        if curated.ticker:
+                            init_idents.setdefault("ticker", curated.ticker)
 
                     matched = Entity(
                         entity_type=_resolve_entity_type(
                             entity_ref.entity_type, entity_ref.mention
                         ),
                         canonical_name=canonical,
+                        short_name=short_name_val,
                         aliases=initial_aliases,
-                        identifiers=dict(entity_ref.identifiers),
+                        identifiers=init_idents,
                         source_ku_ids=[unit.ku_id],
                         created_at=now,
                         updated_at=now,
                     )
                     entities_cache[matched.entity_id] = matched
-                    nk = normalize_entity_name(matched.canonical_name)
-                    norm_cache[matched.entity_id] = nk
-                    if nk:
-                        name_index.setdefault(nk, []).append(matched.entity_id)
-                    for alias in matched.aliases:
-                        ak = normalize_entity_name(alias)
-                        if ak and ak != nk:
-                            alias_index.setdefault(ak, []).append(matched.entity_id)
-                    # Generate description for new entity.
-                    # Fail-fast: a missing description weakens disambiguation
-                    # signal; letting it silently degrade is what produced the
-                    # 2026-05 duplicate-entity outbreak when the LLM quota ran
-                    # out. Surface the failure so the pipeline can record it.
+                    _index_entity(matched)
+                    created_new = True
+
+                if created_new:
+                    nk = norm_cache[matched.entity_id]
+                    # Generate description for new entity (fail-fast).
                     if self._description_generator and not matched.description:
                         desc = self._description_generator.generate(
                             matched.canonical_name,
@@ -996,10 +1369,7 @@ class EntityResolver:
                             matched.description = desc
                         if self._circuit_breaker is not None:
                             self._circuit_breaker.record_success()
-                    # Generate aliases for new entity.
-                    # Fail-fast for the same reason: a canonical-name-only
-                    # entity is unmatchable by later documents that use a
-                    # different surface form, which cascades into duplicates.
+                    # Generate aliases for new entity (fail-fast).
                     if self._alias_generator:
                         generated = self._alias_generator.generate(
                             matched.canonical_name,
@@ -1019,13 +1389,22 @@ class EntityResolver:
                         if self._circuit_breaker is not None:
                             self._circuit_breaker.record_success()
                 else:
-                    # Alias dedup: skip if normalized form already present
-                    # Also skip if the mention is not a valid entity name
-                    # (prevents country names etc. from becoming aliases)
+                    # Alias dedup + subsidiary alias pollution guard:
+                    # never append a bare parent name onto a subsidiary entity.
                     mention_norm = normalize_entity_name(entity_ref.mention)
                     existing_norms = {normalize_entity_name(a) for a in matched.aliases}
+                    is_parent_alias_on_sub = (
+                        matched.secid is None
+                        and bool(mention_norm)
+                        and is_subsidiary_or_branch_name(
+                            matched.canonical_name,
+                            mention_norm,
+                            entity_type=matched.entity_type,
+                        )
+                    )
                     if (
-                        is_valid_entity_mention(entity_ref.mention)
+                        not is_parent_alias_on_sub
+                        and is_valid_entity_mention(entity_ref.mention)
                         and entity_ref.mention not in matched.aliases
                         and mention_norm not in existing_norms
                         and len(matched.aliases) < _MAX_ALIASES
@@ -1037,8 +1416,20 @@ class EntityResolver:
                             )
                     if unit.ku_id not in matched.source_ku_ids:
                         matched.source_ku_ids.append(unit.ku_id)
-                    matched.identifiers.update(entity_ref.identifiers)
+                    # Protect master-managed identifier keys from dirty overwrites
+                    for k, v in entity_ref.identifiers.items():
+                        if not v:
+                            continue
+                        if matched.secid is not None and (
+                            k == "secid"
+                            or (k in ("ticker", "hk_secid") and k in matched.identifiers)
+                        ):
+                            continue
+                        matched.identifiers[k] = v
+                    if matched.secid is not None:
+                        matched.identifiers["secid"] = matched.secid
                     matched.updated_at = now
+
                 entity_ref.entity_id = matched.entity_id
                 entity_ref.entity_type = matched.entity_type
                 touched_entities[matched.entity_id] = matched
@@ -1058,22 +1449,31 @@ class EntityResolver:
 
         For a single candidate, returns it directly. For multiple candidates,
         uses embedding-based disambiguation if an embedding provider is
-        configured and all candidates have descriptions. Otherwise falls back
-        to the first candidate (highest layer priority).
+        configured. Otherwise falls back to the first candidate (highest
+        layer priority, with listed master entities prioritized).
         """
         if not candidates:
             return None
         if len(candidates) == 1:
             return candidates[0]
 
+        # Stable priority sort: listed (secid) > curated short_name > original layer order
+        ordered = sorted(
+            candidates,
+            key=lambda c: (
+                0 if c.secid is not None else 1,
+                0 if c.short_name is not None else 1,
+            ),
+        )
+
         # Multiple candidates: attempt embedding disambiguation
         if self._embedding_provider is not None:
-            result = self._disambiguate(candidates, unit_summary, unit_evidence)
+            result = self._disambiguate(ordered, unit_summary, unit_evidence)
             if result is not None:
                 return result
             # Disambiguation inconclusive — fall through to first candidate
 
-        return candidates[0]
+        return ordered[0]
 
     def _disambiguate(
         self,
@@ -1102,8 +1502,6 @@ class EntityResolver:
         # Fail-fast: the embedding provider already retries internally; if it
         # still fails (e.g. quota exhausted) we surface an
         # EntityEnhancementError instead of silently picking candidates[0].
-        # Picking the first candidate on every embedding outage is what lets
-        # wrong merges accumulate.
         all_texts = [ku_context] + candidate_texts
         try:
             embeddings = self._embedding_provider.embed(all_texts)  # type: ignore[union-attr]
@@ -1148,14 +1546,77 @@ class EntityResolver:
         norm_cache: dict[str, str],
         name_index: dict[str, list[str]],
         alias_index: dict[str, list[str]],
+        *,
+        short_name_index: dict[str, list[str]] | None = None,
+        entity_type: str | None = None,
+        extra_candidates: list[Entity] | None = None,
     ) -> list[Entity]:
         """Return all candidate entities for a mention, ordered by layer priority."""
+        from src.entity_master import (
+            extract_stock_core_name,
+            is_subsidiary_or_branch_name,
+            lookup_curated_master,
+        )
+
         normalized = normalize_entity_name(mention)
         candidates: dict[str, Entity] = {}
+        curated = lookup_curated_master(mention)
+        curated_core = normalize_entity_name(curated.short_name) if curated else ""
+
+        def _is_blocked_pair(cand: Entity, *, via_alias: bool = False) -> bool:
+            # Never merge a subsidiary mention into a listed master entity
+            if cand.secid is not None:
+                cand_core = extract_stock_core_name(cand.short_name or cand.canonical_name)
+                if cand_core and is_subsidiary_or_branch_name(
+                    mention,
+                    cand_core,
+                    entity_type=entity_type,
+                    master_short_name=cand.short_name,
+                ):
+                    return True
+            # When mention is a curated cross-market parent (e.g. "特斯拉"/"Tesla"),
+            # block subsidiary companies carrying its bare alias (e.g. 雄安销售公司),
+            # while allowing distinct entity types (e.g. Product "苹果期货") to
+            # proceed to embedding disambiguation.
+            if (
+                curated is not None
+                and curated_core
+                and cand.entity_type in ("Company", None)
+            ):
+                if is_subsidiary_or_branch_name(
+                    cand.canonical_name,
+                    curated_core,
+                    entity_type=cand.entity_type,
+                    master_short_name=curated.short_name,
+                ):
+                    return True
+            # When matching via alias_index, block a subsidiary company from
+            # hijacking a bare parent mention.
+            if (
+                via_alias
+                and normalized
+                and cand.secid is None
+                and cand.entity_type in ("Company", None)
+            ):
+                if is_subsidiary_or_branch_name(
+                    cand.canonical_name,
+                    normalized,
+                    entity_type=cand.entity_type,
+                ):
+                    return True
+            return False
+
+        # Priority candidates from ambiguous master-data match (e.g. "平安")
+        if extra_candidates:
+            for cand in extra_candidates:
+                if cand.entity_id not in candidates and not _is_blocked_pair(cand):
+                    candidates[cand.entity_id] = cand
 
         # Layer 1: identifier exact match via entity_identifiers table (indexed)
         if identifiers:
             for key, value in identifiers.items():
+                if not value:
+                    continue
                 for entity in self.repository._entities_by_identifier(key, value):
                     if entity.entity_id not in candidates:
                         if entity.entity_id not in entities_cache:
@@ -1168,34 +1629,54 @@ class EntityResolver:
                                 ak = normalize_entity_name(alias)
                                 if ak and ak != nk:
                                     alias_index.setdefault(ak, []).append(entity.entity_id)
-                        candidates[entity.entity_id] = entities_cache[entity.entity_id]
+                        cand = entities_cache[entity.entity_id]
+                        if not _is_blocked_pair(cand):
+                            candidates[entity.entity_id] = cand
 
         # Layer 1.5: cross-lingual alias → resolve to Chinese name → match
-        cross_lingual = EntityRepository._CROSS_LINGUAL_ALIASES.get(
-            mention.strip().lower()
+        cross_lingual = (
+            curated.short_name
+            if curated is not None
+            else EntityRepository._CROSS_LINGUAL_ALIASES.get(mention.strip().lower())
         )
         if cross_lingual:
             cross_norm = normalize_entity_name(cross_lingual)
+            if short_name_index is not None:
+                for eid in short_name_index.get(cross_norm, []):
+                    cand = entities_cache[eid]
+                    if eid not in candidates and not _is_blocked_pair(cand):
+                        candidates[eid] = cand
             for eid in name_index.get(cross_norm, []):
-                if eid not in candidates:
-                    candidates[eid] = entities_cache[eid]
+                cand = entities_cache[eid]
+                if eid not in candidates and not _is_blocked_pair(cand):
+                    candidates[eid] = cand
             for eid in alias_index.get(cross_norm, []):
-                if eid not in candidates:
-                    candidates[eid] = entities_cache[eid]
+                cand = entities_cache[eid]
+                if eid not in candidates and not _is_blocked_pair(cand, via_alias=True):
+                    candidates[eid] = cand
 
-        # Layer 2: normalized canonical name exact match via index (O(1))
+        # Layer 2: short_name & normalized canonical name exact match via index (O(1))
+        if short_name_index is not None:
+            for eid in short_name_index.get(normalized, []):
+                cand = entities_cache[eid]
+                if eid not in candidates and not _is_blocked_pair(cand):
+                    candidates[eid] = cand
         for eid in name_index.get(normalized, []):
-            if eid not in candidates:
-                candidates[eid] = entities_cache[eid]
+            cand = entities_cache[eid]
+            if eid not in candidates and not _is_blocked_pair(cand):
+                candidates[eid] = cand
 
         # Layer 3: normalized alias exact match via index (O(1))
         for eid in alias_index.get(normalized, []):
-            if eid not in candidates:
-                candidates[eid] = entities_cache[eid]
+            cand = entities_cache[eid]
+            if eid not in candidates and not _is_blocked_pair(cand, via_alias=True):
+                candidates[eid] = cand
 
         # Layer 4: SequenceMatcher fuzzy match (no type constraint — type may be None)
         for entity in entities_cache.values():
             if entity.entity_id in candidates:
+                continue
+            if _is_blocked_pair(entity):
                 continue
             norm_name = norm_cache[entity.entity_id]
             similarity = SequenceMatcher(None, normalized, norm_name).ratio()

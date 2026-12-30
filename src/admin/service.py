@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from src.admin.audit import AuditLogRepository
 from src.admin.auth import TokenPayload
 from src.entities import Entity
+from src.entity_master import VALID_STOCK_SECID_RE
 from src.event_merging import EventCluster
 
 if TYPE_CHECKING:
@@ -147,13 +149,41 @@ class AdminWriteService:
         entity = entities[0]
         old_state = entity.model_dump(mode="json")
 
-        allowed = {"canonical_name", "entity_type", "description", "aliases", "identifiers", "tags"}
+        allowed = {
+            "canonical_name",
+            "short_name",
+            "secid",
+            "entity_type",
+            "description",
+            "aliases",
+            "identifiers",
+            "tags",
+        }
+        if "secid" in updates and updates["secid"] is not None:
+            new_secid = str(updates["secid"]).strip()
+            if new_secid:
+                if not VALID_STOCK_SECID_RE.match(new_secid):
+                    raise ValueError(
+                        f"Invalid secid format: {new_secid!r} (expected ^(0|1|116)\\.\\d{{5,6}}$)"
+                    )
+                existing = self.entity_repo.get_by_secid(new_secid)
+                if existing is not None and existing.entity_id != entity_id:
+                    raise ValueError(
+                        f"secid {new_secid!r} is already assigned to entity {existing.entity_id}"
+                    )
+                updates = {**updates, "secid": new_secid}
+            else:
+                updates = {**updates, "secid": None}
+
         for key, value in updates.items():
-            if key in allowed and value is not None:
+            if key in allowed and (value is not None or key == "secid"):
                 setattr(entity, key, value)
         entity.updated_at = datetime.now(UTC)
 
-        self.entity_repo.save_batch([entity])
+        try:
+            self.entity_repo.save_batch([entity])
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"Entity update violates uniqueness constraint: {exc}") from exc
         self._sync_graph(entities=[entity])
         self._audit(
             action="entity.edit",
@@ -177,6 +207,11 @@ class AdminWriteService:
 
         source = source_list[0]
         target = target_list[0]
+        if source.secid and target.secid and source.secid != target.secid:
+            raise ValueError(
+                f"Cannot merge entities with different secids: "
+                f"{source.secid} vs {target.secid}"
+            )
         old_state = {
             "source": source.model_dump(mode="json"),
             "target": target.model_dump(mode="json"),
@@ -209,13 +244,22 @@ class AdminWriteService:
 
         target.source_ku_ids = list(dict.fromkeys([*target.source_ku_ids, *source.source_ku_ids]))
         target.tags = list(dict.fromkeys([*target.tags, *source.tags]))
+        if not target.short_name and source.short_name:
+            target.short_name = source.short_name
+        if not target.secid and source.secid:
+            target.secid = source.secid
         if not target.description and source.description:
             target.description = source.description
         target.updated_at = datetime.now(UTC)
 
-        # Persist: save merged target, delete source
-        self.entity_repo.save_batch([target])
-        self.entity_repo.delete_by_id(source_id)
+        # Persist: delete source first when transferring its secid to target
+        # so the partial unique index on entities(secid) is never violated.
+        if source.secid and target.secid == source.secid:
+            self.entity_repo.delete_by_id(source_id)
+            self.entity_repo.save_batch([target])
+        else:
+            self.entity_repo.save_batch([target])
+            self.entity_repo.delete_by_id(source_id)
 
         # Update KUs
         self._update_kus_entity_refs(source_id, target_id)

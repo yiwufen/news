@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "schema_version": "1.1.0",
+  "schema_version": "1.2.0",
   "description": "Shared canonical contract between news (upstream KG & marketdata MCP) and downstream consumers (e.g. fin-trace).",
   "event_types": [
     "financial_performance",
@@ -90,6 +90,7 @@
   "sync_api": {
     "base_path": "/api/sync/v1",
     "endpoints": {
+      "entity_search": "GET /api/sync/v1/entities/search",
       "entity_events": "GET /api/sync/v1/entities/{entity_id}/events",
       "events_feed": "GET /api/sync/v1/events/feed",
       "entity_relations": "GET /api/sync/v1/entities/{entity_id}/relations"
@@ -111,13 +112,20 @@
       "feed_max_entity_ids": 100,
       "relations_limit_min": 1,
       "relations_limit_default": 100,
-      "relations_limit_max": 500
+      "relations_limit_max": 500,
+      "entity_search_limit_min": 1,
+      "entity_search_limit_default": 10,
+      "entity_search_limit_max": 50,
+      "entity_search_offset_max": 500,
+      "entity_search_query_max_len": 100
     },
     "error_codes": [
       "INVALID_CURSOR",
       "INVALID_TIME_RANGE",
       "INVALID_EVENT_TYPE",
       "INVALID_RELATION_TYPE",
+      "INVALID_QUERY",
+      "INVALID_ENTITY_TYPE",
       "TOO_MANY_ENTITIES",
       "ENTITY_NOT_FOUND",
       "VALIDATION_ERROR",

@@ -85,12 +85,26 @@ class KnowledgeGraphSync:
                     FOR (c:EventCluster) REQUIRE c.id IS UNIQUE
                     """
                 )
+                session.run(
+                    """
+                    CREATE INDEX entity_secid_index IF NOT EXISTS
+                    FOR (e:Entity) ON (e.secid)
+                    """
+                )
+                session.run(
+                    """
+                    CREATE INDEX entity_short_name_index IF NOT EXISTS
+                    FOR (e:Entity) ON (e.short_name)
+                    """
+                )
 
                 for entity in entities:
                     session.run(
                         """
                         MERGE (e:Entity {id: $id})
                         SET e.name = $name,
+                            e.short_name = $short_name,
+                            e.secid = $secid,
                             e.entity_type = $entity_type,
                             e.aliases = $aliases,
                             e.primary_identifier = $primary_identifier,
@@ -101,9 +115,11 @@ class KnowledgeGraphSync:
                         """,
                         id=entity.entity_id,
                         name=entity.canonical_name,
+                        short_name=entity.short_name,
+                        secid=entity.secid,
                         entity_type=entity.entity_type,
                         aliases=entity.aliases,
-                        primary_identifier=next(iter(entity.identifiers.values()), None),
+                        primary_identifier=entity.secid or next(iter(entity.identifiers.values()), None),
                         identifiers_json=json.dumps(entity.identifiers, ensure_ascii=False),
                         tags=entity.tags,
                         source_ku_ids=entity.source_ku_ids,
