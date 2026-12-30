@@ -60,11 +60,21 @@ def paginated_entities(
     entity_type: str = "",
 ) -> tuple[int, list[dict[str, Any]]]:
     with _connect(db_path) as conn:
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(entities)").fetchall()
+        }
+        has_master_cols = {"short_name", "secid"} <= cols
+
         clauses: list[str] = []
         params: list[Any] = []
         if search:
-            clauses.append("canonical_name LIKE ?")
-            params.append(f"%{search}%")
+            if has_master_cols:
+                clauses.append("(canonical_name LIKE ? OR short_name LIKE ? OR secid LIKE ?)")
+                params.extend([f"%{search}%", f"%{search}%", f"%{search}%"])
+            else:
+                clauses.append("canonical_name LIKE ?")
+                params.append(f"%{search}%")
         if entity_type:
             clauses.append("entity_type = ?")
             params.append(entity_type)
@@ -74,9 +84,14 @@ def paginated_entities(
         total = conn.execute(f"SELECT COUNT(*) AS cnt FROM entities {where}", params).fetchone()["cnt"]
 
         offset = (page - 1) * page_size
+        select_cols = (
+            "entity_id, canonical_name, short_name, secid, entity_type, updated_at"
+            if has_master_cols
+            else "entity_id, canonical_name, NULL AS short_name, NULL AS secid, entity_type, updated_at"
+        )
         rows = conn.execute(
             f"""
-            SELECT entity_id, canonical_name, entity_type, updated_at
+            SELECT {select_cols}
             FROM entities {where}
             ORDER BY updated_at DESC
             LIMIT ? OFFSET ?

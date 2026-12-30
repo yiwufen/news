@@ -147,7 +147,16 @@ class AdminWriteService:
         entity = entities[0]
         old_state = entity.model_dump(mode="json")
 
-        allowed = {"canonical_name", "entity_type", "description", "aliases", "identifiers", "tags"}
+        allowed = {
+            "canonical_name",
+            "short_name",
+            "secid",
+            "entity_type",
+            "description",
+            "aliases",
+            "identifiers",
+            "tags",
+        }
         for key, value in updates.items():
             if key in allowed and value is not None:
                 setattr(entity, key, value)
@@ -177,6 +186,11 @@ class AdminWriteService:
 
         source = source_list[0]
         target = target_list[0]
+        if source.secid and target.secid and source.secid != target.secid:
+            raise ValueError(
+                f"Cannot merge entities with different secids: "
+                f"{source.secid} vs {target.secid}"
+            )
         old_state = {
             "source": source.model_dump(mode="json"),
             "target": target.model_dump(mode="json"),
@@ -209,13 +223,22 @@ class AdminWriteService:
 
         target.source_ku_ids = list(dict.fromkeys([*target.source_ku_ids, *source.source_ku_ids]))
         target.tags = list(dict.fromkeys([*target.tags, *source.tags]))
+        if not target.short_name and source.short_name:
+            target.short_name = source.short_name
+        if not target.secid and source.secid:
+            target.secid = source.secid
         if not target.description and source.description:
             target.description = source.description
         target.updated_at = datetime.now(UTC)
 
-        # Persist: save merged target, delete source
-        self.entity_repo.save_batch([target])
-        self.entity_repo.delete_by_id(source_id)
+        # Persist: delete source first when transferring its secid to target
+        # so the partial unique index on entities(secid) is never violated.
+        if source.secid and target.secid == source.secid:
+            self.entity_repo.delete_by_id(source_id)
+            self.entity_repo.save_batch([target])
+        else:
+            self.entity_repo.save_batch([target])
+            self.entity_repo.delete_by_id(source_id)
 
         # Update KUs
         self._update_kus_entity_refs(source_id, target_id)

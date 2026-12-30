@@ -4,12 +4,23 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 import time
+import unicodedata
 from typing import Any, Iterable, Literal, Sequence, cast
 
 from src.admin.observability import mark_degraded
-from src.entities import Entity, EntityRepository
+from src.entities import Entity, EntityRepository, normalize_entity_name
+from src.entity_master import (
+    IDENTIFIER_CODE_KEYS,
+    clean_stock_short_name,
+    extract_stock_core_name,
+    format_ticker_from_secid,
+    is_subsidiary_or_branch_name,
+    parse_secid_parts,
+    parse_security_code,
+)
 from src.graph.connection import get_connection
 from src.graph.knowledge_retrieval import (
     GraphConnectionLike,
@@ -31,6 +42,8 @@ from src.sync_api.errors import (
 )
 from src.sync_api.schemas import (
     DirectRelationType,
+    EntityMatchReason,
+    EntitySearchItem,
     RelationDirection,
     SyncCounterpartEntity,
     SyncEventItem,
@@ -57,6 +70,8 @@ _CYPHER_DIRECT_EDGES: dict[str, str] = {
             CASE WHEN src.id = $entity_id THEN 'outgoing' ELSE 'incoming' END AS direction,
             other.id AS counterpart_entity_id,
             coalesce(other.name, other.id) AS counterpart_name,
+            other.short_name AS counterpart_short_name,
+            other.secid AS counterpart_secid,
             other.entity_type AS counterpart_entity_type,
             other.primary_identifier AS counterpart_primary_identifier,
             r.first_seen AS first_seen,
@@ -86,6 +101,8 @@ _CYPHER_DIRECT_EDGES: dict[str, str] = {
             'outgoing' AS direction,
             other.id AS counterpart_entity_id,
             coalesce(other.name, other.id) AS counterpart_name,
+            other.short_name AS counterpart_short_name,
+            other.secid AS counterpart_secid,
             other.entity_type AS counterpart_entity_type,
             other.primary_identifier AS counterpart_primary_identifier,
             r.first_seen AS first_seen,
@@ -115,6 +132,8 @@ _CYPHER_DIRECT_EDGES: dict[str, str] = {
             'incoming' AS direction,
             other.id AS counterpart_entity_id,
             coalesce(other.name, other.id) AS counterpart_name,
+            other.short_name AS counterpart_short_name,
+            other.secid AS counterpart_secid,
             other.entity_type AS counterpart_entity_type,
             other.primary_identifier AS counterpart_primary_identifier,
             r.first_seen AS first_seen,
@@ -197,6 +216,7 @@ class SyncEventRepository:
         self.entity_repo = entity_repo or EntityRepository(db_path)
         if ensure_schema:
             self.ku_repo.ensure_sync_schema()
+            self.entity_repo.ensure_master_schema()
 
     def _connect(self) -> sqlite3.Connection:
         return self.ku_repo._connect()
@@ -497,6 +517,8 @@ class SyncRelationRepository:
                         canonical_name=str(
                             rec["counterpart_name"] or rec["counterpart_entity_id"]
                         ),
+                        short_name=rec["counterpart_short_name"] if "counterpart_short_name" in rec else None,
+                        secid=rec["counterpart_secid"] if "counterpart_secid" in rec else None,
                         entity_type=rec["counterpart_entity_type"],
                         primary_identifier=rec["counterpart_primary_identifier"],
                     ),
@@ -508,3 +530,432 @@ class SyncRelationRepository:
                 )
             )
         return entity, relations, has_more
+
+
+MAX_SEARCH_CANDIDATES = 200
+_PASS1_SUFFICIENT_THRESHOLD = 80
+
+_MATCH_BASE_SCORES: dict[EntityMatchReason, float] = {
+    "secid_exact": 120.0,
+    "identifier_exact": 120.0,
+    "short_name_exact": 100.0,
+    "canonical_exact": 95.0,
+    "cross_lingual_exact": 90.0,
+    "alias_exact": 75.0,
+    "prefix_match": 55.0,
+    "contains_match": 30.0,
+}
+
+_SEARCH_IDENTIFIER_KEYS: tuple[str, ...] = tuple(sorted(IDENTIFIER_CODE_KEYS | {"hk_secid"}))
+
+
+def _build_candidate_secids(q_clean: str) -> list[str]:
+    """Derive possible EastMoney secids from a query string."""
+    secids: list[str] = []
+    parsed = parse_security_code(q_clean)
+    if parsed:
+        secids.append(parsed)
+    if q_clean.isdigit() and len(q_clean) == 6:
+        for m in ("1", "0"):
+            cand = f"{m}.{q_clean}"
+            if cand not in secids:
+                secids.append(cand)
+    elif q_clean.isdigit() and len(q_clean) == 5:
+        cand = f"116.{q_clean}"
+        if cand not in secids:
+            secids.append(cand)
+    return secids
+
+
+class SyncEntitySearchRepository:
+    """Pure-SQLite lightweight entity search repository (zero external calls).
+
+    Automatically compatible with both migrated databases (having ``short_name`` /
+    ``secid`` columns) and unmigrated read-only legacy databases.
+    """
+
+    def __init__(
+        self,
+        db_path: str = DEFAULT_DB_PATH,
+        entity_repo: EntityRepository | None = None,
+    ) -> None:
+        self.db_path = db_path
+        self.entity_repo = entity_repo or EntityRepository(db_path)
+
+    def _connect(self) -> sqlite3.Connection:
+        return self.entity_repo._connect()
+
+    def search_entities(
+        self,
+        query: str,
+        *,
+        entity_type: str | None = None,
+        listed_only: bool = False,
+        limit: int = 10,
+        offset: int = 0,
+    ) -> tuple[list[EntitySearchItem], int, bool]:
+        q_clean = unicodedata.normalize("NFKC", query).strip()
+        q_lower = q_clean.lower()
+        q_norm = normalize_entity_name(q_clean)
+        q_core = extract_stock_core_name(q_clean)
+
+        candidate_secids = _build_candidate_secids(q_clean)
+        candidate_secid_set = set(candidate_secids)
+        formatted_tickers = {
+            t for s in candidate_secids if (t := format_ticker_from_secid(s)) is not None
+        }
+
+        cross_zh = EntityRepository._CROSS_LINGUAL_ALIASES.get(q_lower)
+        cross_zh_norm = normalize_entity_name(cross_zh) if cross_zh else ""
+        cross_zh_core = extract_stock_core_name(cross_zh) if cross_zh else ""
+
+        has_master_cols = self.entity_repo._master_schema_ready
+        candidates: dict[str, Entity] = {}
+
+        def _extra_where(alias_prefix: str = "e.") -> tuple[str, list[Any]]:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if entity_type is not None:
+                clauses.append(f"{alias_prefix}entity_type = ?")
+                params.append(entity_type)
+            if listed_only and has_master_cols:
+                clauses.append(f"{alias_prefix}secid IS NOT NULL AND {alias_prefix}secid != ''")
+            return (" AND " + " AND ".join(clauses)) if clauses else "", params
+
+        def _collect(rows: list[sqlite3.Row]) -> None:
+            for row in rows:
+                if len(candidates) >= MAX_SEARCH_CANDIDATES:
+                    break
+                try:
+                    ent = Entity.model_validate(json.loads(row["payload"]))
+                except Exception:
+                    continue
+                if ent.entity_id in candidates:
+                    continue
+                if entity_type is not None and ent.entity_type != entity_type:
+                    continue
+                if listed_only and not ent.secid:
+                    continue
+                candidates[ent.entity_id] = ent
+
+        try:
+            with self._connect() as conn:
+                extra_sql, extra_params = _extra_where("e.")
+
+                # --- Pass 1: exact B-Tree index hits ---
+                if has_master_cols and candidate_secids:
+                    ph = ", ".join("?" for _ in candidate_secids)
+                    rows = conn.execute(
+                        f"SELECT e.payload FROM entities e WHERE e.secid IN ({ph}){extra_sql}",
+                        [*candidate_secids, *extra_params],
+                    ).fetchall()
+                    _collect(rows)
+
+                ident_probes = list(
+                    dict.fromkeys(
+                        [
+                            q_clean,
+                            q_clean.upper(),
+                            q_clean.lower(),
+                            *candidate_secids,
+                            *formatted_tickers,
+                        ]
+                    )
+                )
+                if ident_probes and len(candidates) < MAX_SEARCH_CANDIDATES:
+                    key_ph = ", ".join("?" for _ in _SEARCH_IDENTIFIER_KEYS)
+                    val_ph = ", ".join("?" for _ in ident_probes)
+                    rows = conn.execute(
+                        f"""
+                        SELECT DISTINCT e.payload
+                        FROM entities e
+                        JOIN entity_identifiers i ON e.entity_id = i.entity_id
+                        WHERE i.identifier_key IN ({key_ph})
+                          AND i.identifier_value IN ({val_ph}){extra_sql}
+                        LIMIT ?
+                        """,
+                        [
+                            *_SEARCH_IDENTIFIER_KEYS,
+                            *ident_probes,
+                            *extra_params,
+                            MAX_SEARCH_CANDIDATES - len(candidates),
+                        ],
+                    ).fetchall()
+                    _collect(rows)
+
+                if has_master_cols and len(candidates) < MAX_SEARCH_CANDIDATES:
+                    short_probes = list(
+                        dict.fromkeys(
+                            p
+                            for p in (
+                                q_clean,
+                                f"{q_clean}A",
+                                f"{q_clean}B",
+                                f"{q_clean}-W",
+                                f"{q_clean}-SW",
+                                cross_zh or "",
+                                f"{cross_zh}A" if cross_zh else "",
+                                f"{cross_zh}-W" if cross_zh else "",
+                            )
+                            if p
+                        )
+                    )
+                    if short_probes:
+                        ph = ", ".join("?" for _ in short_probes)
+                        rows = conn.execute(
+                            f"SELECT e.payload FROM entities e WHERE e.short_name IN ({ph}){extra_sql} LIMIT ?",
+                            [*short_probes, *extra_params, MAX_SEARCH_CANDIDATES - len(candidates)],
+                        ).fetchall()
+                        _collect(rows)
+
+                norm_probes = list(
+                    dict.fromkeys(
+                        p for p in (q_norm, q_core, cross_zh_norm, cross_zh_core) if p
+                    )
+                )
+                if norm_probes and len(candidates) < MAX_SEARCH_CANDIDATES:
+                    ph = ", ".join("?" for _ in norm_probes)
+                    rows = conn.execute(
+                        f"SELECT e.payload FROM entities e WHERE e.normalized_name IN ({ph}){extra_sql} LIMIT ?",
+                        [*norm_probes, *extra_params, MAX_SEARCH_CANDIDATES - len(candidates)],
+                    ).fetchall()
+                    _collect(rows)
+
+                if norm_probes and len(candidates) < MAX_SEARCH_CANDIDATES:
+                    ph = ", ".join("?" for _ in norm_probes)
+                    rows = conn.execute(
+                        f"""
+                        SELECT DISTINCT e.payload
+                        FROM entities e
+                        JOIN entity_aliases a ON e.entity_id = a.entity_id
+                        WHERE a.normalized_alias IN ({ph}){extra_sql}
+                        LIMIT ?
+                        """,
+                        [*norm_probes, *extra_params, MAX_SEARCH_CANDIDATES - len(candidates)],
+                    ).fetchall()
+                    _collect(rows)
+
+                # --- Pass 2: bounded prefix + contains fallback ---
+                need_pass2 = len(candidates) < _PASS1_SUFFICIENT_THRESHOLD or offset > 0
+                if need_pass2 and len(candidates) < MAX_SEARCH_CANDIDATES:
+                    prefix_targets = list(
+                        dict.fromkeys(p for p in (q_clean, cross_zh or "") if p)
+                    )
+                    if has_master_cols:
+                        for pt in prefix_targets:
+                            if len(candidates) >= MAX_SEARCH_CANDIDATES:
+                                break
+                            rows = conn.execute(
+                                f"SELECT e.payload FROM entities e WHERE e.short_name LIKE ?{extra_sql} LIMIT ?",
+                                [f"{pt}%", *extra_params, MAX_SEARCH_CANDIDATES - len(candidates)],
+                            ).fetchall()
+                            _collect(rows)
+
+                    for np in norm_probes:
+                        if len(candidates) >= MAX_SEARCH_CANDIDATES:
+                            break
+                        rows = conn.execute(
+                            f"SELECT e.payload FROM entities e WHERE e.normalized_name LIKE ?{extra_sql} LIMIT ?",
+                            [f"{np}%", *extra_params, MAX_SEARCH_CANDIDATES - len(candidates)],
+                        ).fetchall()
+                        _collect(rows)
+
+                    for np in norm_probes:
+                        if len(candidates) >= MAX_SEARCH_CANDIDATES:
+                            break
+                        rows = conn.execute(
+                            f"""
+                            SELECT DISTINCT e.payload
+                            FROM entities e
+                            JOIN entity_aliases a ON e.entity_id = a.entity_id
+                            WHERE a.normalized_alias LIKE ?{extra_sql}
+                            LIMIT ?
+                            """,
+                            [f"{np}%", *extra_params, MAX_SEARCH_CANDIDATES - len(candidates)],
+                        ).fetchall()
+                        _collect(rows)
+
+                    if len(candidates) < MAX_SEARCH_CANDIDATES:
+                        remaining = min(100, MAX_SEARCH_CANDIDATES - len(candidates))
+                        contains_targets = list(
+                            dict.fromkeys(p for p in (q_clean, cross_zh or "") if p)
+                        )
+                        for ct in contains_targets:
+                            if remaining <= 0:
+                                break
+                            if has_master_cols:
+                                rows = conn.execute(
+                                    f"""
+                                    SELECT e.payload FROM entities e
+                                    WHERE (e.short_name LIKE ? OR e.canonical_name LIKE ?){extra_sql}
+                                    LIMIT ?
+                                    """,
+                                    [f"%{ct}%", f"%{ct}%", *extra_params, remaining],
+                                ).fetchall()
+                            else:
+                                rows = conn.execute(
+                                    f"""
+                                    SELECT e.payload FROM entities e
+                                    WHERE e.canonical_name LIKE ?{extra_sql}
+                                    LIMIT ?
+                                    """,
+                                    [f"%{ct}%", *extra_params, remaining],
+                                ).fetchall()
+                            _collect(rows)
+                            remaining = min(100, MAX_SEARCH_CANDIDATES - len(candidates))
+        except sqlite3.Error as exc:
+            logger.error("SQLite error searching entities for %r: %s", query, exc)
+            raise StorageUnavailableError() from exc
+
+        # Score and deterministically sort candidates
+        ident_match_values = {
+            v.lower()
+            for v in (q_clean, *candidate_secids, *formatted_tickers)
+            if v
+        }
+        # Detect whether the query itself looks like a subsidiary/region query
+        query_has_sub_signal = bool(
+            q_norm and is_subsidiary_or_branch_name(q_clean, q_norm)
+        )
+
+        scored_items: list[EntitySearchItem] = []
+        for ent in candidates.values():
+            reason = self._classify_match_reason(
+                ent,
+                q_clean=q_clean,
+                q_lower=q_lower,
+                q_norm=q_norm,
+                q_core=q_core,
+                candidate_secid_set=candidate_secid_set,
+                ident_match_values=ident_match_values,
+                cross_zh=cross_zh,
+                cross_zh_norm=cross_zh_norm,
+                cross_zh_core=cross_zh_core,
+            )
+            display_name = ent.short_name or ent.canonical_name
+            market, symbol = parse_secid_parts(ent.secid)
+            is_listed = ent.secid is not None
+            ku_count = len(ent.source_ku_ids)
+
+            score = _MATCH_BASE_SCORES[reason]
+            if is_listed:
+                score += 25.0
+                if market in (0, 1):
+                    score += 3.0
+            if entity_type is None:
+                if ent.entity_type == "Company":
+                    score += 5.0
+                elif ent.entity_type == "Organization":
+                    score += 2.0
+            score += min(12.0, 3.0 * math.log1p(ku_count))
+
+            if not query_has_sub_signal and not is_listed:
+                sub_probe_core = cross_zh_norm or q_norm or q_clean
+                if sub_probe_core and is_subsidiary_or_branch_name(
+                    ent.canonical_name,
+                    sub_probe_core,
+                    entity_type=ent.entity_type,
+                ):
+                    score -= 20.0
+
+            score -= min(10.0, 0.4 * max(0, len(display_name) - len(q_clean)))
+            score = round(score, 2)
+
+            scored_items.append(
+                EntitySearchItem(
+                    entity_id=ent.entity_id,
+                    canonical_name=ent.canonical_name,
+                    short_name=ent.short_name,
+                    display_name=display_name,
+                    secid=ent.secid,
+                    symbol=symbol,
+                    market=market,
+                    entity_type=ent.entity_type,
+                    aliases=list(ent.aliases),
+                    identifiers=dict(ent.identifiers),
+                    is_listed=is_listed,
+                    ku_count=ku_count,
+                    match_reason=reason,
+                    score=score,
+                )
+            )
+
+        scored_items.sort(
+            key=lambda item: (
+                -item.score,
+                0 if item.is_listed else 1,
+                -item.ku_count,
+                len(item.display_name),
+                item.entity_id,
+            )
+        )
+
+        total = len(scored_items)
+        page = scored_items[offset : offset + limit]
+        has_more = (offset + len(page)) < total
+        return page, total, has_more
+
+    @staticmethod
+    def _classify_match_reason(
+        ent: Entity,
+        *,
+        q_clean: str,
+        q_lower: str,
+        q_norm: str,
+        q_core: str,
+        candidate_secid_set: set[str],
+        ident_match_values: set[str],
+        cross_zh: str | None,
+        cross_zh_norm: str,
+        cross_zh_core: str,
+    ) -> EntityMatchReason:
+        if ent.secid and ent.secid in candidate_secid_set:
+            return "secid_exact"
+
+        for key, val in ent.identifiers.items():
+            if key in _SEARCH_IDENTIFIER_KEYS and val and val.strip().lower() in ident_match_values:
+                return "identifier_exact"
+
+        if ent.short_name:
+            sn_clean = clean_stock_short_name(ent.short_name).lower()
+            sn_core = extract_stock_core_name(ent.short_name)
+            if sn_clean == q_lower or (q_norm and sn_core == q_norm) or (q_core and sn_core == q_core):
+                return "short_name_exact"
+
+        cn_clean = clean_stock_short_name(ent.canonical_name).lower()
+        cn_norm = normalize_entity_name(ent.canonical_name)
+        if cn_clean == q_lower or (q_norm and cn_norm == q_norm):
+            return "canonical_exact"
+
+        if cross_zh:
+            cz_lower = cross_zh.lower()
+            if ent.short_name:
+                sn_clean = clean_stock_short_name(ent.short_name).lower()
+                sn_core = extract_stock_core_name(ent.short_name)
+                if sn_clean == cz_lower or (cross_zh_norm and sn_core == cross_zh_norm) or (cross_zh_core and sn_core == cross_zh_core):
+                    return "cross_lingual_exact"
+            if cn_clean == cz_lower or (cross_zh_norm and cn_norm == cross_zh_norm):
+                return "cross_lingual_exact"
+
+        for alias in ent.aliases:
+            al_clean = clean_stock_short_name(alias).lower()
+            al_norm = normalize_entity_name(alias)
+            if (
+                al_clean == q_lower
+                or (q_norm and al_norm == q_norm)
+                or (cross_zh_norm and al_norm == cross_zh_norm)
+            ):
+                return "alias_exact"
+
+        # Prefix check
+        prefix_probes = [p for p in (q_lower, q_norm, cross_zh_norm) if p]
+        for probe in prefix_probes:
+            if ent.short_name and clean_stock_short_name(ent.short_name).lower().startswith(probe):
+                return "prefix_match"
+            if cn_clean.startswith(probe) or cn_norm.startswith(probe):
+                return "prefix_match"
+            for alias in ent.aliases:
+                if clean_stock_short_name(alias).lower().startswith(probe) or normalize_entity_name(alias).startswith(probe):
+                    return "prefix_match"
+
+        return "contains_match"

@@ -19,6 +19,16 @@ from src.knowledge_base import (
 
 DirectRelationType = Literal["OWNERSHIP", "GOVERNANCE", "COMMERCIAL", "RISK"]
 RelationDirection = Literal["outgoing", "incoming"]
+EntityMatchReason = Literal[
+    "secid_exact",
+    "identifier_exact",
+    "short_name_exact",
+    "canonical_exact",
+    "cross_lingual_exact",
+    "alias_exact",
+    "prefix_match",
+    "contains_match",
+]
 
 
 class SyncErrorResponse(BaseModel):
@@ -34,6 +44,8 @@ class SyncEntitySummary(BaseModel):
 
     entity_id: str
     canonical_name: str
+    short_name: str | None = None
+    secid: str | None = None
     entity_type: str | None = None
     aliases: list[str] = Field(default_factory=list)
     identifiers: dict[str, str] = Field(default_factory=dict)
@@ -93,6 +105,8 @@ class SyncCounterpartEntity(BaseModel):
 
     entity_id: str
     canonical_name: str
+    short_name: str | None = None
+    secid: str | None = None
     entity_type: str | None = None
     primary_identifier: str | None = None
 
@@ -120,5 +134,37 @@ class EntityRelationsResponse(BaseModel):
     relations: list[SyncRelationItem]
     count: int
     limit: int
+    has_more: bool
+    corpus_version: int
+
+
+class EntitySearchItem(BaseModel):
+    """Lightweight deterministic entity search candidate."""
+
+    entity_id: str
+    canonical_name: str
+    short_name: str | None = None
+    display_name: str
+    secid: str | None = None
+    symbol: str | None = None
+    market: int | None = None
+    entity_type: str | None = None
+    aliases: list[str] = Field(default_factory=list)
+    identifiers: dict[str, str] = Field(default_factory=dict)
+    is_listed: bool = False
+    ku_count: int = 0
+    match_reason: EntityMatchReason
+    score: float
+
+
+class EntitySearchResponse(BaseModel):
+    """Paginated lightweight entity search response."""
+
+    query: str
+    items: list[EntitySearchItem]
+    count: int
+    total: int
+    limit: int
+    offset: int
     has_more: bool
     corpus_version: int

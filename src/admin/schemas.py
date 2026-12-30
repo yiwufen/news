@@ -29,6 +29,8 @@ class HealthResponse(BaseModel):
 class EntitySummary(BaseModel):
     entity_id: str
     canonical_name: str
+    short_name: str | None = None
+    secid: str | None = None
     entity_type: str | None = None
     updated_at: str
 

@@ -20,6 +20,11 @@ from src.schemas.query import IntentType
 from src.sync_api import (
     CURSOR_FORMAT,
     CURSOR_SORT_ORDER,
+    ENTITY_SEARCH_LIMIT_DEFAULT,
+    ENTITY_SEARCH_LIMIT_MAX,
+    ENTITY_SEARCH_LIMIT_MIN,
+    ENTITY_SEARCH_OFFSET_MAX,
+    ENTITY_SEARCH_QUERY_MAX_LEN,
     EVENTS_LIMIT_DEFAULT,
     EVENTS_LIMIT_MAX,
     EVENTS_LIMIT_MIN,
@@ -122,6 +127,11 @@ def test_sync_api_contract_matches_constants() -> None:
         "relations_limit_min": RELATIONS_LIMIT_MIN,
         "relations_limit_default": RELATIONS_LIMIT_DEFAULT,
         "relations_limit_max": RELATIONS_LIMIT_MAX,
+        "entity_search_limit_min": ENTITY_SEARCH_LIMIT_MIN,
+        "entity_search_limit_default": ENTITY_SEARCH_LIMIT_DEFAULT,
+        "entity_search_limit_max": ENTITY_SEARCH_LIMIT_MAX,
+        "entity_search_offset_max": ENTITY_SEARCH_OFFSET_MAX,
+        "entity_search_query_max_len": ENTITY_SEARCH_QUERY_MAX_LEN,
     }
 
 

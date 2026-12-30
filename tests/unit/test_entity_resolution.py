@@ -507,3 +507,101 @@ class TestCosineSimilarity:
 
     def test_opposite_vectors(self):
         assert abs(_cosine_similarity([1.0, 0.0], [-1.0, 0.0]) + 1.0) < 1e-6
+
+
+# ===========================================================================
+# Master-Data Priority Linking & Subsidiary Guardrails (news#31)
+# ===========================================================================
+
+class TestMasterDataEntityResolution:
+    """Tests for master-data priority linking and subsidiary anti-hijacking."""
+
+    def test_boe_master_linking_and_subsidiary_isolation(self, tmp_path: Path):
+        from src.entity_master import EntityMasterIndex
+        from src.marketdata.models import Instrument
+
+        repo = EntityRepository(str(tmp_path / "test.db"))
+        master = EntityMasterIndex(
+            [
+                Instrument("0.000725", "000725", 0, "京东方Ａ", "jdfa", "stock"),
+                Instrument("116.00710", "00710", 116, "京东方精电", None, "stock"),
+            ]
+        )
+        resolver = EntityResolver(repo, master_index=master)
+        cache: dict[str, Entity] = {}
+
+        e1 = _resolve_single(resolver, "京东方", entities_cache=cache)
+        e2 = _resolve_single(resolver, "京东方Ａ", entities_cache=cache)
+        e3 = _resolve_single(resolver, "000725.SZ", entities_cache=cache)
+        assert e1.entity_id == e2.entity_id == e3.entity_id
+        assert e1.secid == "0.000725"
+        assert e1.short_name == "京东方A"
+
+        # Subsidiary MUST NOT merge into listed parent
+        sub = _resolve_single(resolver, "合肥京东方光电科技有限公司", entities_cache=cache)
+        assert sub.entity_id != e1.entity_id
+        assert sub.secid is None
+
+    def test_tesla_curated_master_isolated_from_xiongan_subsidiary(self, tmp_path: Path):
+        repo = EntityRepository(str(tmp_path / "test.db"))
+        resolver = EntityResolver(repo)
+
+        # Historical dirty state: subsidiary carries bare alias "特斯拉"
+        sub = _make_entity(
+            "特斯拉汽车销售服务（雄安）有限公司",
+            aliases=["特斯拉汽车销售服务（雄安）有限公司", "特斯拉"],
+        )
+        cache = {sub.entity_id: sub}
+
+        res_zh = _resolve_single(resolver, "特斯拉", entities_cache=cache)
+        res_en = _resolve_single(resolver, "Tesla", entities_cache=cache)
+        assert res_zh.entity_id != sub.entity_id
+        assert res_zh.entity_id == res_en.entity_id
+        assert res_zh.short_name == "特斯拉"
+        assert res_zh.secid is None
+        assert res_zh.identifiers.get("ticker") == "TSLA"
+
+    def test_ambiguous_short_name_disambiguated_by_embedding(self, tmp_path: Path):
+        from src.entity_master import EntityMasterIndex
+        from src.marketdata.models import Instrument
+
+        repo = EntityRepository(str(tmp_path / "test.db"))
+        master = EntityMasterIndex(
+            [
+                Instrument("1.601318", "601318", 1, "中国平安", "zgpa", "stock"),
+                Instrument("0.000001", "000001", 0, "平安银行", "payh", "stock"),
+            ]
+        )
+        provider = _make_mock_embedding_provider(
+            similarities={"保险集团": 0.92, "商业银行": 0.35},
+        )
+        resolver = EntityResolver(
+            repo, embedding_provider=provider, master_index=master
+        )
+
+        e_ins = _make_entity(
+            "中国平安",
+            aliases=["中国平安", "平安"],
+            description="综合金融与保险集团",
+        )
+        e_ins.short_name = "中国平安"
+        e_ins.secid = "1.601318"
+
+        e_bank = _make_entity(
+            "平安银行",
+            aliases=["平安银行", "平安"],
+            description="全国性股份制商业银行",
+        )
+        e_bank.short_name = "平安银行"
+        e_bank.secid = "0.000001"
+
+        cache = {e_ins.entity_id: e_ins, e_bank.entity_id: e_bank}
+        matched = _resolve_with_context(
+            resolver,
+            "平安",
+            summary="平安发布2026年寿险新业务价值报告",
+            entities_cache=cache,
+        )
+        assert matched is not None
+        assert matched.entity_id == e_ins.entity_id
+        provider.embed.assert_called_once()

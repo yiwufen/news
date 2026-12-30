@@ -245,6 +245,8 @@
 | `entity_id` | `str` | 是 | 标准实体主键 |
 | `entity_type` | `Literal["Company", "Organization", "Person", "Product", "Asset"] \| None` | 否 | 实体类型，允许暂未分类（默认 `None`，以 `src/entities.py` 实现为准） |
 | `canonical_name` | `str` | 是 | 标准名称 |
+| `short_name` | `str \| None` | 否 | 规范展示简称（如 `京东方A`、`贵州茅台`、`特斯拉`），下游按 `short_name or canonical_name` 回退展示 |
+| `secid` | `str \| None` | 否 | 东财标准股票证券主键（`^(0\|1\|116)\.\d{5,6}$`，如 `0.000725`、`1.600519`、`116.00700`），仅上市股票主体非空 |
 | `aliases` | `list[str]` | 否 | 别名、简称、外文名 |
 | `identifiers` | `dict[str, str]` | 否 | 稳定标识，如证券代码、注册号 |
 | `description` | `str \| None` | 否 | 实体简述 |

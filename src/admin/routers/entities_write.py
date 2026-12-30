@@ -12,6 +12,8 @@ router = APIRouter(dependencies=[Depends(require_admin)], tags=["entities-write"
 
 class EditEntityRequest(BaseModel):
     canonical_name: str | None = None
+    short_name: str | None = None
+    secid: str | None = None
     entity_type: str | None = None
     description: str | None = None
     aliases: list[str] | None = None

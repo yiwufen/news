@@ -32,26 +32,35 @@ def _build_automaton(
 ) -> tuple[ahocorasick.Automaton, dict[str, str]]:
     """Build Aho-Corasick automaton from entity names/aliases.
 
-    Returns:
-        (automaton, name_to_entity_id) — automaton maps lowercase names to entity_id.
-        name_to_entity_id maps each lowercase name back to entity_id.
+    When multiple entities share a name/alias, listed master entities
+    (``secid is not None``) take precedence so subsidiaries cannot overwrite
+    listed parent prompts.
     """
     automaton = ahocorasick.Automaton()
-    # name_lower → entity_id; last write wins for duplicate names across entities
     name_to_entity_id: dict[str, str] = {}
+
+    def _register(key: str, entity_id: str, entity: "Entity", *, overwrite: bool) -> None:
+        existing_id = name_to_entity_id.get(key)
+        if existing_id is not None:
+            existing = all_entities.get(existing_id)
+            existing_listed = existing is not None and existing.secid is not None
+            new_listed = entity.secid is not None
+            if existing_listed and not new_listed:
+                return
+            if not overwrite and not (new_listed and not existing_listed):
+                return
+        name_to_entity_id[key] = entity_id
+        automaton.add_word(key, key)
 
     for entity_id, entity in all_entities.items():
         if entity.canonical_name:
-            key = entity.canonical_name.lower()
-            name_to_entity_id[key] = entity_id
-            automaton.add_word(key, key)
+            _register(entity.canonical_name.lower(), entity_id, entity, overwrite=True)
+        if entity.short_name:
+            _register(entity.short_name.lower(), entity_id, entity, overwrite=True)
 
         for alias in entity.aliases:
             if alias:
-                key = alias.lower()
-                if key not in name_to_entity_id:
-                    name_to_entity_id[key] = entity_id
-                    automaton.add_word(key, key)
+                _register(alias.lower(), entity_id, entity, overwrite=False)
 
     automaton.make_automaton()
     return automaton, name_to_entity_id

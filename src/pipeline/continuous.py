@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
 if TYPE_CHECKING:
+    from src.entity_master import EntityMasterIndex
     from src.retrieval.vector_index import VectorIndex
 
 from src.entities import (
@@ -101,6 +103,8 @@ class ContinuousPipeline:
         embedding_provider: Any | None = None,
         description_generator: Any | None = None,
         alias_generator: Any | None = None,
+        market_db_path: str | None = None,
+        master_index: EntityMasterIndex | None = None,
     ):
         self.batch_size = batch_size
         self.graph_enabled = graph_enabled
@@ -127,12 +131,18 @@ class ContinuousPipeline:
         # exhausted) to stop a cascading outage from producing half-baked,
         # unmatchable entities — the 2026-05 duplicate-entity root cause.
         self._circuit_breaker = CircuitBreaker(failure_threshold=5)
+        self._master_index = (
+            master_index
+            if master_index is not None
+            else self._try_load_master_index(market_db_path, db_path)
+        )
         self.entity_resolver = EntityResolver(
             self.entity_repo,
             embedding_provider=self._embedding_provider,
             description_generator=self._description_generator,
             alias_generator=alias_generator or AliasGenerator(),
             circuit_breaker=self._circuit_breaker,
+            master_index=self._master_index,
         )
         self.clusterer = EventMerger(
             self.cluster_repo,
@@ -166,6 +176,27 @@ class ContinuousPipeline:
             return VectorIndex(self._db_path, self._embedding_provider)
         except Exception:
             logger.info("Vector index disabled (no embedding config)")
+            return None
+
+    @staticmethod
+    def _try_load_master_index(
+        market_db_path: str | None, db_path: str
+    ) -> EntityMasterIndex | None:
+        """Lazily load EntityMasterIndex from market.db if present and non-empty."""
+        try:
+            from src.entity_master import EntityMasterIndex
+
+            candidate = (
+                Path(market_db_path)
+                if market_db_path is not None
+                else Path(db_path).parent / "market.db"
+            )
+            if not candidate.exists():
+                return None
+            index = EntityMasterIndex.from_market_db(candidate)
+            return index if not index.is_empty else None
+        except Exception as exc:
+            logger.info("Entity master index unavailable (%s); continuing without it", exc)
             return None
 
     @staticmethod
