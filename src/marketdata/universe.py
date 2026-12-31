@@ -3,7 +3,10 @@
 设计要点（见 docs/design-issues/marketdata-mcp-design.md）：
 - 主数据同步是懒加载：超过 24h 由服务层触发重拉，无后台定时任务；
 - 名称/代码/拼音解析一律走本地 instruments 表，不打上游；
-- suggest 在线搜索仅作冷门标的兜底，命中后回写落库。
+- suggest 在线搜索仅作冷门标的兜底：高置信的**精确 US 候选**在三入口（含
+  search）一律回写落库，断网 / 重启后仍可按 secid 离线解析；**旧域（A/H/指数）
+  的搜索候选只展示不回写**，重复搜索与首次展示一致（与基线一致），模糊 /
+  未验证候选永不入库。
 
 美股扩展（news#37 §2.2）：输入只分类一次，search / quote / history 三工具
 共用 :class:`InstrumentResolver`。解析顺序（本地和在线决策）：
@@ -50,7 +53,7 @@ from src.marketdata.symbols import (
     us_request_code,
 )
 from src.marketdata.store import UNIVERSE_SYNC_KEY
-from src.marketdata.us_instruments import US_COMPACT_SHORTCUTS
+from src.marketdata.us_instruments import DEFAULT_US_INSTRUMENTS, US_COMPACT_SHORTCUTS
 
 if TYPE_CHECKING:
     from src.marketdata.providers.base import ListProvider, SearchProvider
@@ -219,6 +222,10 @@ def parse_query(query: str) -> ParsedQuery:
 
 def _us_only(items: list[Instrument]) -> list[Instrument]:
     return [i for i in items if is_us_market(i.market)]
+
+
+# 内置种子美股（service 启动即写入本地）：搜索命中种子完全离线，不询问上游
+_US_SEED_SECIDS = frozenset(i.secid for i in DEFAULT_US_INSTRUMENTS)
 
 
 def _dedup(items: Sequence[Instrument]) -> list[Instrument]:
@@ -468,6 +475,8 @@ class InstrumentResolver:
         self.suggest_max_concurrency = suggest_max_concurrency
         self._clock = clock
         self._negative = _NegativeCache(negative_ttl, negative_max_keys, clock)
+        # 搜索路径对“非种子、已缓存的精确 US”仍在线补旧域候选；同词在 TTL 内不重复询问
+        self._search_refreshed = _NegativeCache(negative_ttl, negative_max_keys, clock)
 
     @property
     def provider(self) -> SearchProvider | None:
@@ -503,9 +512,9 @@ class InstrumentResolver:
         local = await asyncio.to_thread(_local_lookup, self._store, query)
         match pq.kind:
             case QueryKind.US_SECID:
-                return await self._resolve_us_secid(ctx, pq, local, for_search)
+                return await self._resolve_us_secid(ctx, pq, local)
             case QueryKind.US_SUFFIX:
-                return await self._resolve_us_suffix(ctx, pq, local, for_search)
+                return await self._resolve_us_suffix(ctx, pq, local)
             case QueryKind.US_COMPACT:
                 return await self._resolve_us_compact(ctx, pq, local, for_search)
             case QueryKind.BARE_CODE:
@@ -528,8 +537,8 @@ class InstrumentResolver:
     ) -> InstrumentLookup:
         """精确 US 候选：唯一则回写并解析；多于一个（同 ticker 多市场）返回歧义。
 
-        ``cache=False``（搜索路径）不回写：重复搜索保持与首次相同的候选展示，
-        之后的 quote/history 解析再在线确认一次并回写。
+        高置信的精确 US 候选在三入口（含搜索）一律回写（阶段 0B §2.3：断网 /
+        重启后仍可按 secid 离线解析）；只有模糊 / 未验证候选不缓存。
         """
         if len(exact) == 1:
             if cache:
@@ -552,7 +561,7 @@ class InstrumentResolver:
         )
 
     async def _resolve_us_secid(
-        self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument], for_search: bool = False
+        self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument]
     ) -> InstrumentLookup:
         secid = pq.us_secid or ""
         if local:
@@ -562,13 +571,12 @@ class InstrumentResolver:
             return _failed_lookup(NOTE_US_UNVERIFIED)
         exact = [r for r in results if r.secid == secid]
         if exact:
-            if not for_search:  # 搜索不回写：重复搜索展示一致
-                await self._cache_online(exact[0])
+            await self._cache_online(exact[0])  # 精确 US 一律回写（含搜索）
             return InstrumentLookup([exact[0]], used_online=True)
         return InstrumentLookup([], used_online=True)
 
     async def _resolve_us_suffix(
-        self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument], for_search: bool = False
+        self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument]
     ) -> InstrumentLookup:
         symbol = pq.symbol or ""
         if local:
@@ -576,7 +584,7 @@ class InstrumentResolver:
         results = await ctx.suggest(display_to_request_code(symbol) or symbol)
         if results is None:
             return _failed_lookup(NOTE_US_UNVERIFIED)
-        lookup = await self._settle_exact_us(self._exact_us(results, symbol), cache=not for_search)
+        lookup = await self._settle_exact_us(self._exact_us(results, symbol))
         if lookup.candidates:
             return lookup
         return InstrumentLookup([], used_online=True)
@@ -601,7 +609,7 @@ class InstrumentResolver:
         results = await ctx.suggest(display_to_request_code(full) or full)
         online_failed = results is None
         lookup = (
-            await self._settle_exact_us(self._exact_us(results or [], full), cache=not for_search)
+            await self._settle_exact_us(self._exact_us(results or [], full))
             if not online_failed
             else InstrumentLookup([], used_online=True)
         )
@@ -615,7 +623,7 @@ class InstrumentResolver:
                 return InstrumentLookup(local_stripped, used_online=True)
             results2 = await ctx.suggest(display_to_request_code(stripped) or stripped)
             if results2 is not None:
-                lookup2 = await self._settle_exact_us(self._exact_us(results2, stripped), cache=not for_search)
+                lookup2 = await self._settle_exact_us(self._exact_us(results2, stripped))
                 if lookup2.candidates:
                     return lookup2
             else:
@@ -639,6 +647,28 @@ class InstrumentResolver:
             return _failed_lookup(note_search)
         return InstrumentLookup([], used_online=True, note=note_search)
 
+    async def _search_legacy_refresh(
+        self, ctx: _CallContext, exact: Instrument
+    ) -> InstrumentLookup | None:
+        """搜索路径：本地已有非种子的精确 US 时，在线补齐同词的旧域非 US 候选。
+
+        使重复搜索与首次冷库搜索的候选展示一致；只展示、不回写旧域候选。
+        在线故障或同词 TTL 内已刷新过时返回 ``None``（调用方按本地精确项离线返回）。
+        """
+        symbol = exact.symbol
+        if self._search_refreshed.hit(symbol):
+            return None
+        results = await ctx.suggest(display_to_request_code(symbol) or symbol)
+        if results is None:
+            return None
+        self._search_refreshed.set(symbol)
+        legacy = _dedup([
+            r for r in results if not is_us_secid(r.secid) and r.secid != exact.secid
+        ])
+        if not legacy:
+            return None
+        return InstrumentLookup([exact] + legacy, used_online=True, force_ambiguous=True)
+
     async def _resolve_bare_code(
         self,
         ctx: _CallContext,
@@ -651,6 +681,12 @@ class InstrumentResolver:
         exact_local = [i for i in local if i.symbol == symbol]
 
         if len(local) == 1 and exact_local:
+            if for_search and exact_local[0].secid not in _US_SEED_SECIDS:
+                # 搜索：非种子的本地精确 US（多为此前在线确认后回写）仍在线补旧域
+                # 候选，保持与首次冷库搜索一致的候选展示；quote/history 与种子完全离线
+                refreshed = await self._search_legacy_refresh(ctx, exact_local[0])
+                if refreshed is not None:
+                    return refreshed
             # 完整 ticker 的本地精确项：完全离线，拼音路径抢不走
             return InstrumentLookup(local)
         if len(local) >= 2:
@@ -680,11 +716,11 @@ class InstrumentResolver:
             self._negative.set(symbol)
             return InstrumentLookup(local, used_online=True)
 
-        # 本地空查询：在线精确 US 优先（搜索路径不回写，重复搜索展示一致）
+        # 本地空查询：在线精确 US 优先（精确 US 一律回写；搜索附带的旧域候选不回写）
         results = await ctx.suggest(display_to_request_code(symbol) or symbol)
         if results is None:
             return _failed_lookup(NOTE_US_UNVERIFIED if for_search else None)
-        lookup = await self._settle_exact_us(self._exact_us(results, symbol), cache=not for_search)
+        lookup = await self._settle_exact_us(self._exact_us(results, symbol))
         if lookup.candidates:
             if for_search:
                 # 搜索是候选展示：精确 US 在前，旧域非 US 候选按上游顺序跟在后

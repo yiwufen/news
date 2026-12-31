@@ -85,6 +85,13 @@ def _num(v: object) -> float | None:
     return None
 
 
+def _derived(value: float) -> float:
+    """派生计算结果必须有限：有限输入相减/相乘也可能溢出为 inf，按坏行处理。"""
+    if not math.isfinite(value):
+        raise ValueError(f"derived value not finite: {value!r}")
+    return value
+
+
 def _as_object(payload: object, what: str) -> dict[str, Any]:
     """顶层必须是 JSON 对象（HTTP 200 的 JSON 数组/标量按 schema 错误拒绝）。"""
     if not isinstance(payload, dict):
@@ -112,7 +119,7 @@ def _quote_from_row(
     price = _num(item.get("f2"))
     pre_close = _num(item.get("f18"))
     change = (
-        round(price - pre_close, 4)
+        _derived(round(price - pre_close, 4))  # 有限输入相减也可能溢出
         if price is not None and pre_close is not None
         else None
     )

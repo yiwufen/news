@@ -232,6 +232,11 @@ def parse_tencent_quotes(
             raise ValueError(f"tencent time field malformed: {fields[30]!r}")
 
         amount = _num(fields[37])
+        if amount is not None and not is_hk:
+            # 万元换算为元；有限输入相乘也可能溢出，溢出按缺失处理而不是输出 inf
+            amount = amount * 10000
+            if not math.isfinite(amount):
+                amount = None
         currency: Literal["CNY", "HKD", "USD"] | None = None
         quotes[secid] = Quote(
             secid=secid,
@@ -245,7 +250,7 @@ def parse_tencent_quotes(
             low=_num(fields[34]),
             pre_close=_num(fields[4]),
             volume=_num(fields[36]),
-            amount=amount * 10000 if (amount is not None and not is_hk) else amount,
+            amount=amount,
             market_time=market_time,
             source="tencent",
             currency=currency,

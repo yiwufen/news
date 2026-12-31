@@ -12,8 +12,9 @@
 - 使用单调时钟与 ``try/finally`` 释放 slot，取消向上传播；测试可注入
   clock/sleep，避免真实 sleep。等待队列用按需创建的 Future 而不是
   asyncio.Lock/Semaphore，使同一个 gate 可跨多个事件循环复用。一次
-  acquire 的全部等待共用一个绝对 deadline；新请求排在队尾不抢空槽，
-  被唤醒的队首直接承接空槽，被唤醒却取消的 waiter 把空槽转交给下一项。
+  acquire 的全部等待共用一个绝对 deadline；唤醒队首时为其登记有主的
+  预留槽（新请求只能使用未预留容量，先被调度也抢不走），被唤醒者恢复
+  后同步转为在途，被唤醒却取消/超时的 waiter 把预留槽转交给下一项。
 - 取得槽后整次网络请求再包一层 ``timeout`` 总时限（排队预算单独计算），
   持续滴答的慢响应不会无限占用槽位；到期按可重试超时处理并释放槽。
 
@@ -75,11 +76,14 @@ def parse_retry_after(value: str | None, *, now: datetime | None = None) -> floa
 
 
 class _EndpointState:
-    __slots__ = ("next_start_at", "inflight", "cooldown_until", "waiters")
+    __slots__ = ("next_start_at", "inflight", "reserved", "reserved_futs", "cooldown_until", "waiters")
 
     def __init__(self) -> None:
         self.next_start_at = 0.0
         self.inflight = 0
+        # 已唤醒、尚未恢复执行的 waiter 预留的槽数（有主，新请求不得占用）
+        self.reserved = 0
+        self.reserved_futs: set[asyncio.Future[None]] = set()
         self.cooldown_until = 0.0
         self.waiters: deque[asyncio.Future[None]] = deque()
 
@@ -169,69 +173,51 @@ class USRequestGate:
         while state.waiters:
             fut = state.waiters.popleft()
             if not fut.done():
-                fut.set_result(None)
+                fut.set_result(None)  # 冷却广播：不预留槽，被唤醒者直接以冷却失败
+
+    def _capacity(self, state: _EndpointState) -> int:
+        """未被占用也未被预留的槽数；新请求只能使用这部分容量。"""
+        return self._max_inflight - state.inflight - state.reserved
 
     def _wake_next(self, state: _EndpointState) -> bool:
-        """有空槽时按 FIFO 唤醒一个排队者；返回是否有人被唤醒。"""
-        if state.inflight >= self._max_inflight:
+        """有未预留空槽时按 FIFO 唤醒一个排队者并为其预留该槽；返回是否有人被唤醒。"""
+        if self._capacity(state) <= 0:
             return False
         while state.waiters:
             fut = state.waiters.popleft()
             if not fut.done():
+                state.reserved += 1
+                state.reserved_futs.add(fut)
                 fut.set_result(None)
                 return True
         return False
 
+    def _drop_reservation(self, state: _EndpointState, fut: asyncio.Future[None]) -> None:
+        """被唤醒却在承接前退出（取消/超时）的 waiter：归还其预留槽。"""
+        if fut in state.reserved_futs:
+            state.reserved_futs.discard(fut)
+            state.reserved = max(0, state.reserved - 1)
+
     async def acquire(self, endpoint: str, *, provider: str) -> None:
         """取得一次请求许可；冷却中/排队超时抛本地限流 ``ProviderError``。
 
-        队列秩序：新请求在任何排队者之后入队，不抢空槽；被 ``_wake_next``
-        唤醒的队首在有槽时直接承接该槽（即使后面还有排队者），否则以同一
-        绝对 deadline 重新排队。整个等待过程共用一个 deadline；被唤醒的
-        waiter 若在拿到槽前被取消，把空槽转交给下一项，不会出现
-        ``inflight=0`` 而后续 waiter 仍排队到超时的情况。
+        队列秩序：新请求只使用**未被预留**的空槽，否则排到队尾；
+        ``_wake_next`` 唤醒队首时为它登记一个有主的预留槽，被唤醒者恢复
+        后同步把预留转为在途（中间没有 await），因此先被调度的新请求也
+        抢不走已交接的槽。被唤醒者在承接前被取消或超时，预留槽归还并
+        转交给下一项。整个等待过程共用一个绝对 deadline。
         """
         state = self._state(endpoint)
         self._check_cooldown(endpoint, state, provider)
 
-        granted = not state.waiters and state.inflight < self._max_inflight
-        deadline: float | None = None
-        while not granted:
-            if deadline is None:
-                deadline = self._clock() + self._max_queue_wait
-            loop = asyncio.get_running_loop()
-            fut: asyncio.Future[None] = loop.create_future()
-            state.waiters.append(fut)
-            try:
-                remaining = max(0.0, deadline - self._clock())
-                await asyncio.wait_for(fut, timeout=remaining)
-            except TimeoutError:
-                # 排队超时：按本地限流失败，不记上游源故障、不重试
-                self._discard_waiter(state, fut)
-                self._wake_next(state)
-                raise _local_error(
-                    provider,
-                    f"local rate limit: queue wait exceeded "
-                    f"{self._max_queue_wait:.1f}s for {endpoint}",
-                ) from None
-            except BaseException:
-                # 取消向上传播；尚未取得 slot：离开队列，若已被唤醒则把空槽交给下一项
-                self._discard_waiter(state, fut)
-                self._wake_next(state)
-                raise
-            # 被唤醒：可能因 429 冷却而唤醒，先退出冷却检查；冷却中则级联唤醒
-            # 后续排队者，让它们同样立即以冷却失败而不是睡到排队超时
-            try:
-                self._check_cooldown(endpoint, state, provider)
-            except ProviderError:
-                self._wake_next(state)
-                raise
-            # 被唤醒的队首承接空槽；竞争失败（恢复前槽已被占走）则以同一
-            # deadline 重新排队。检查与计数之间没有 await，不会超发
-            granted = state.inflight < self._max_inflight
+        if not state.waiters and self._capacity(state) > 0:
+            state.inflight += 1
+        else:
+            await self._queue_for_slot(endpoint, state, provider)
 
-        state.inflight += 1
         try:
+            # 刚取得槽（含被唤醒者）：冷却可能已在排队期间开启，立即退出
+            self._check_cooldown(endpoint, state, provider)
             start_at = max(self._clock(), state.next_start_at)
             state.next_start_at = start_at + self._min_interval
             delay = start_at - self._clock()
@@ -243,8 +229,46 @@ class USRequestGate:
             self.release(endpoint)
             raise
 
+    async def _queue_for_slot(
+        self, endpoint: str, state: _EndpointState, provider: str
+    ) -> None:
+        deadline = self._clock() + self._max_queue_wait
+        while True:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[None] = loop.create_future()
+            state.waiters.append(fut)
+            try:
+                remaining = max(0.0, deadline - self._clock())
+                await asyncio.wait_for(fut, timeout=remaining)
+            except TimeoutError:
+                # 排队超时：按本地限流失败，不记上游源故障、不重试
+                self._discard_waiter(state, fut)
+                self._drop_reservation(state, fut)  # 与唤醒同时到期时归还预留
+                self._wake_next(state)
+                raise _local_error(
+                    provider,
+                    f"local rate limit: queue wait exceeded "
+                    f"{self._max_queue_wait:.1f}s for {endpoint}",
+                ) from None
+            except BaseException:
+                # 取消向上传播；尚未承接：离开队列，若已被唤醒则把预留槽交给下一项
+                self._discard_waiter(state, fut)
+                self._drop_reservation(state, fut)
+                self._wake_next(state)
+                raise
+            if fut in state.reserved_futs:
+                # 被唤醒且持有预留：同步转为在途，之后由持有者负责 release
+                self._drop_reservation(state, fut)
+                state.inflight += 1
+                return
+            # 冷却广播唤醒（无预留）：仍在冷却则立即失败，否则以同一 deadline 重新排队
+            self._check_cooldown(endpoint, state, provider)
+            if self._capacity(state) > 0:
+                state.inflight += 1
+                return
+
     def release(self, endpoint: str) -> None:
-        """释放 slot（``try/finally`` 调用），并按 FIFO 唤醒一个排队者。"""
+        """释放 slot（``try/finally`` 调用），并按 FIFO 为下一排队者预留该槽。"""
         state = self._endpoints.get(endpoint)
         if state is None:
             return

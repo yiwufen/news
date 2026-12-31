@@ -41,6 +41,22 @@ from src.schemas.query import IntentType, make_query
 _DEFAULT_THREAD_LIMIT = 19
 
 
+def _finite_jsonable(value: Any) -> Any:
+    """递归把非有限浮点（inf/nan）换成 None。
+
+    Python ``json.dumps`` 默认把它们写成 ``Infinity``/``NaN``，不是合法 JSON，
+    严格解析的调用方会整批读取失败；结构化输出侧已被置为 null，这里让
+    文本 JSON 与之一致。行情源层已按行隔离越界数值，本函数是输出边界的兜底。
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _finite_jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_jsonable(v) for v in value]
+    return value
+
+
 async def _send_json_response(
     send,
     status: int,
@@ -757,7 +773,7 @@ def create_server(
             result["degraded_note"] = (
                 "部分或全部行情来自本地旧快照（见各条 as_of），上游行情源当前不可用"
             )
-        return result
+        return _finite_jsonable(result)
 
     @mcp.tool()
     async def get_stock_history(
@@ -857,6 +873,6 @@ def create_server(
             }
         if isinstance(res, dict) and res.get("degraded"):
             mark_degraded(True)
-        return res
+        return _finite_jsonable(res)
 
     return mcp
