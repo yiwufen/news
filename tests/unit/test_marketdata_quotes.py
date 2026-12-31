@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
+import httpx
 import pytest
 
 from typing import cast
@@ -21,6 +23,9 @@ from src.marketdata.providers.base import (
     QuoteProvider,
     SearchProvider,
 )
+from src.marketdata.providers.eastmoney import EastMoneyProvider
+from src.marketdata.providers.tencent import TencentProvider
+from src.marketdata.providers.us_http import USRequestGate
 from src.marketdata.quotes import (
     AllSourcesUnavailable,
     CircuitBreaker,
@@ -758,3 +763,92 @@ class TestUsTtlAndHelpers:
         assert snaps["105.NVDA"]["currency"] == "USD"
         assert "currency" not in snaps["1.600519"]
         assert snaps["105.NVDA"]["stale"] is True and snaps["105.NVDA"]["as_of"] == "2026-12-30T21:00:00+00:00"
+
+
+# ---------------------------------------------------------------------------
+# news#37 阶段 2（盲审 P1-1 回归）：主源坏包切备，整批与另一域不丢
+# ---------------------------------------------------------------------------
+
+_FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "marketdata"
+
+
+def _real_us_providers(
+    primary_responses: list[httpx.Response | Exception], backup_body: bytes | None = None
+) -> tuple[EastMoneyProvider, TencentProvider, list[httpx.Request], list[httpx.Request]]:
+    import copy
+
+    seen_p: list[httpx.Request] = []
+    seen_b: list[httpx.Request] = []
+    queue = list(primary_responses)
+    body = backup_body if backup_body is not None else (_FIXTURES / "tencent_us_quote_closed.txt").read_bytes()
+
+    def handler_p(request: httpx.Request) -> httpx.Response:
+        seen_p.append(request)
+        step = queue.pop(0) if queue else httpx.Response(200, json={})
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+    def handler_b(request: httpx.Request) -> httpx.Response:
+        seen_b.append(request)
+        return httpx.Response(200, content=body, headers={"content-type": "text/html; charset=GBK"})
+
+    eastmoney = EastMoneyProvider(transport=httpx.MockTransport(handler_p), gate=USRequestGate(min_interval=0.0))
+    tencent = TencentProvider(transport=httpx.MockTransport(handler_b), gate=USRequestGate(min_interval=0.0))
+    return eastmoney, tencent, seen_p, seen_b
+
+
+def _ulist_with(**changes: object) -> dict[str, Any]:
+    import copy
+
+    payload = copy.deepcopy(json.loads((_FIXTURES / "eastmoney_us_ulist_closed.json").read_text(encoding="utf-8")))
+    row = next(r for r in payload["data"]["diff"] if r["f12"] == "NVDA")
+    row.update(changes)
+    return payload
+
+
+class TestPrimaryBadPacketSwitchesToBackup:
+    def _service(self, store: MarketStore, eastmoney: EastMoneyProvider, tencent: TencentProvider) -> QuoteService:
+        return QuoteService(
+            store, [FlippableProvider("fake")], MarketDataSettings(quote_ttl_open=0.0, quote_ttl_closed=0.0, retries_per_source=0),
+            us_providers=[eastmoney, tencent],
+        )
+
+    def test_bad_timestamp_row_isolated_and_backup_fills_only_the_gap(self, us_store: MarketStore) -> None:
+        eastmoney, tencent, seen_p, seen_b = _real_us_providers([httpx.Response(200, json=_ulist_with(f124=10 ** 30))])
+        outcome = asyncio.run(self._service(us_store, eastmoney, tencent).get_quotes(["NVDA", "SPY", "600519"]))
+        # 同批正常行（SPY）保留，坏行（NVDA）由腾讯补缺；A 股域不受影响
+        assert [(q["secid"], q["source"]) for q in outcome.quotes] == [("105.NVDA", "tencent"), ("107.SPY", "eastmoney"), ("1.600519", "fake")]
+        assert outcome.unresolved == [] and outcome.degraded is False
+        assert str(seen_b[0].url).rsplit("/q=", 1)[1] == "usNVDA"  # 备源只收缺项
+        assert outcome.quotes[0]["currency"] == "USD" and outcome.quotes[0]["price"] == pytest.approx(136.67)
+
+    def test_json_array_body_switches_whole_batch_to_backup(self, us_store: MarketStore) -> None:
+        eastmoney, tencent, seen_p, seen_b = _real_us_providers([httpx.Response(200, json=[])])
+        outcome = asyncio.run(self._service(us_store, eastmoney, tencent).get_quotes(["NVDA", "SPY"]))
+        assert [(q["secid"], q["source"]) for q in outcome.quotes] == [("105.NVDA", "tencent"), ("107.SPY", "tencent")]
+        assert str(seen_b[0].url).rsplit("/q=", 1)[1] == "usNVDA,usSPY"
+        assert outcome.degraded is False
+
+    def test_malformed_primary_and_html_backup_is_all_sources_unavailable(self, us_store: MarketStore) -> None:
+        # 主源坏包 + 备源 HTML（旧实现把 HTML 当合法空 → no_data 且记源成功）
+        eastmoney, tencent, _, _ = _real_us_providers([httpx.Response(200, json=[])], backup_body=b"<html>down</html>")
+        with pytest.raises(AllSourcesUnavailable) as exc:
+            asyncio.run(self._service(us_store, eastmoney, tencent).get_quotes(["NVDA"]))
+        assert len(exc.value.errors) == 2 and "not protocol" in exc.value.errors[1]
+
+    def test_unexpected_provider_exception_is_contained(self, us_store: MarketStore) -> None:
+        class BuggyUS(QuoteProvider):
+            name = "buggy"
+
+            async def fetch_quotes(self, secids: list[str]) -> dict[str, Quote]:
+                raise OverflowError("timestamp out of range")
+
+        eastmoney, tencent, _, _ = _real_us_providers([])
+        svc = QuoteService(
+            us_store, [], MarketDataSettings(quote_ttl_open=0.0, quote_ttl_closed=0.0, retries_per_source=1),
+            us_providers=[BuggyUS(), tencent],
+        )
+        outcome = asyncio.run(svc.get_quotes(["NVDA"]))
+        assert outcome.quotes[0]["source"] == "tencent"
+        assert svc._us_breakers["buggy"].is_open() is False  # 单次失败不熔断，但已计入

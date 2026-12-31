@@ -11,7 +11,11 @@
   后退出；冷却同时覆盖直接 suggest。searchapi 的冷却不波及 push2/push2his。
 - 使用单调时钟与 ``try/finally`` 释放 slot，取消向上传播；测试可注入
   clock/sleep，避免真实 sleep。等待队列用按需创建的 Future 而不是
-  asyncio.Lock/Semaphore，使同一个 gate 可跨多个事件循环复用。
+  asyncio.Lock/Semaphore，使同一个 gate 可跨多个事件循环复用。一次
+  acquire 的全部等待共用一个绝对 deadline；被唤醒却取消的 waiter 把空槽
+  转交给下一项。
+- 取得槽后整次网络请求再包一层 ``timeout`` 总时限（排队预算单独计算），
+  持续滴答的慢响应不会无限占用槽位；到期按可重试超时处理并释放槽。
 
 分类口径（``ProviderError`` 兼容属性）：timeout / 连接 / TLS / 5xx 为可
 重试临时失败；429、普通 4xx、本地限流不重试；429 与本地限流不计入熔断。
@@ -167,36 +171,59 @@ class USRequestGate:
             if not fut.done():
                 fut.set_result(None)
 
+    def _wake_next(self, state: _EndpointState) -> bool:
+        """有空槽时按 FIFO 唤醒一个排队者；返回是否有人被唤醒。"""
+        if state.inflight >= self._max_inflight:
+            return False
+        while state.waiters:
+            fut = state.waiters.popleft()
+            if not fut.done():
+                fut.set_result(None)
+                return True
+        return False
+
     async def acquire(self, endpoint: str, *, provider: str) -> None:
-        """取得一次请求许可；冷却中/排队超时抛本地限流 ``ProviderError``。"""
+        """取得一次请求许可；冷却中/排队超时抛本地限流 ``ProviderError``。
+
+        整个等待过程（首次排队、被唤醒后竞争失败再排队）共用一个绝对
+        deadline；被唤醒的 waiter 若在拿到槽前被取消，把空槽转交给下一项，
+        不会出现 ``inflight=0`` 而后续 waiter 仍排队到超时的情况。
+        """
         state = self._state(endpoint)
         self._check_cooldown(endpoint, state, provider)
 
-        if state.waiters or state.inflight >= self._max_inflight:
+        deadline: float | None = None
+        while state.waiters or state.inflight >= self._max_inflight:
+            if deadline is None:
+                deadline = self._clock() + self._max_queue_wait
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[None] = loop.create_future()
             state.waiters.append(fut)
-            deadline = self._clock() + self._max_queue_wait
             try:
                 remaining = max(0.0, deadline - self._clock())
                 await asyncio.wait_for(fut, timeout=remaining)
             except TimeoutError:
                 # 排队超时：按本地限流失败，不记上游源故障、不重试
                 self._discard_waiter(state, fut)
+                self._wake_next(state)
                 raise _local_error(
                     provider,
                     f"local rate limit: queue wait exceeded "
                     f"{self._max_queue_wait:.1f}s for {endpoint}",
                 ) from None
             except BaseException:
-                # 取消向上传播；此时尚未取得 slot，只需离开队列
+                # 取消向上传播；尚未取得 slot：离开队列，若已被唤醒则把空槽交给下一项
                 self._discard_waiter(state, fut)
+                self._wake_next(state)
                 raise
-            # 被唤醒：可能因 429 冷却而唤醒，先退出冷却检查
-            self._check_cooldown(endpoint, state, provider)
-            if state.inflight >= self._max_inflight:
-                # 极端竞态：slot 已被占用，重新排队
-                return await self.acquire(endpoint, provider=provider)
+            # 被唤醒：可能因 429 冷却而唤醒，先退出冷却检查；冷却中则级联唤醒
+            # 后续排队者，让它们同样立即以冷却失败而不是睡到排队超时
+            try:
+                self._check_cooldown(endpoint, state, provider)
+            except ProviderError:
+                self._wake_next(state)
+                raise
+            # 竞争失败（slot 已被后来者占走）时以同一 deadline 重新排队
 
         state.inflight += 1
         try:
@@ -217,12 +244,7 @@ class USRequestGate:
         if state is None:
             return
         state.inflight = max(0, state.inflight - 1)
-        if state.waiters and state.inflight < self._max_inflight:
-            while state.waiters:
-                fut = state.waiters.popleft()
-                if not fut.done():
-                    fut.set_result(None)
-                    break
+        self._wake_next(state)
 
 
 async def us_get(
@@ -237,13 +259,22 @@ async def us_get(
     """美股域共享 GET：经 gate 节流，HTTP 结果按口径归一为 ``ProviderError``。
 
     2xx/3xx 返回原响应交解析层；429 开冷却并立即失败；5xx 可重试；其他
-    4xx 不重试；网络/超时可重试。
+    4xx 不重试；网络/超时可重试。取得槽之后整次网络请求受 ``timeout``
+    总时限约束（httpx 的分阶段超时之外再包一层 deadline，持续少量滴答
+    的慢响应不能无限占用 endpoint 槽）；排队预算在 gate 内单独计算。
     """
     endpoint = endpoint_key(url)
     await gate.acquire(endpoint, provider=provider)
     try:
         try:
-            resp = await client.get(url, params=params, timeout=timeout)
+            resp = await asyncio.wait_for(
+                client.get(url, params=params, timeout=timeout), timeout=timeout
+            )
+        except TimeoutError as exc:
+            # 总时限到期（wait_for 已取消底层请求）：可重试临时失败
+            raise ProviderError(
+                provider, f"timeout: total budget {timeout:.2f}s exceeded", retryable=True
+            ) from exc
         except httpx.TimeoutException as exc:
             raise ProviderError(provider, f"timeout: {exc}", retryable=True) from exc
         except httpx.TransportError as exc:

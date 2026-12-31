@@ -147,18 +147,23 @@ def parse_tencent_quotes(
     US 行（代码 ``us`` 开头）须至少 38 字段，索引 2 必须等于请求对应的
     ``SYMBOL.OQ/.N/.AM``（防同码串源），索引 35 必须为 ``USD``；坏身份、
     坏时间（含跳时/重复小时）、坏币种的行隔离（跳过并记日志），其余正常行
-    不受影响；有 US 行但全部被隔离按源失败。响应里一条 US 行都没有视为正常
-    空（上层按 no_data 处理）。A/H 行保留现有字段位与运算。
+    不受影响；有 US 行但全部被隔离按源失败。全部请求为 US 时，正文须是
+    协议文本（至少一条 ``v_xxx="..."`` 行，如上游无命中时的
+    ``v_pv_none_match="1";``）才算正常空（上层按 no_data 处理）；HTML/空
+    正文等非协议响应按 schema 错误拒绝，不得记为源成功。A/H 行保留现有
+    字段位与运算。
     """
     code_to_secid = {v: k for k, v in wanted.items()}
     quotes: dict[str, Quote] = {}
     us_lines = 0
     isolated = 0
+    protocol_lines = 0
 
     for raw_line in body.splitlines():
         line = raw_line.strip()
         if not line.startswith("v_") or '="' not in line:
             continue
+        protocol_lines += 1
         head, _, value = line.partition('="')
         code = head[2:]  # v_sh600519 -> sh600519
         fields = value.rstrip('";').split("~")
@@ -249,7 +254,10 @@ def parse_tencent_quotes(
         if us_lines and isolated == us_lines:
             raise ValueError("tencent payload has no parsable rows")
         if us_lines == 0 and all(c.startswith("us") for c in wanted.values()):
-            return {}  # 正常空响应：上游无该标的行情
+            if protocol_lines == 0:
+                # 非协议正文（HTML 错误页、空正文、网关页）不是合法空
+                raise ValueError("tencent quote response is not protocol text")
+            return {}  # 正常空响应：上游无该标的行情（如 v_pv_none_match）
         raise ValueError("tencent payload has no parsable rows")
     return quotes
 

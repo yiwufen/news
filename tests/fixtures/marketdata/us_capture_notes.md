@@ -1,9 +1,10 @@
-# US 美股 fixtures 采集说明（news#37 阶段 1）
+# US 美股 fixtures 采集说明（news#37 阶段 1 采集，阶段 2 补采盘中包）
 
 本目录下所有 `*_us_*` / `tencent_us_*` fixtures 均为 **真实上游响应的原始字节**（只读 GET，
-无任何改写、裁剪或合成）。采集时间 2026-12-31 06:35:22–06:35:25 UTC（美东 2026-12-31 01:35 EST，
-即 **2026-12-30 收盘后、盘前之前的休市时段**）。采集元数据：请求 URL、状态、字节数、耗时见
-`.tmp/us_capture_meta.json`（gitignored，已随本说明复述关键项）。
+无任何改写、裁剪或合成）。收盘包采集时间 2026-12-31 06:35:22–06:35:25 UTC（美东 2026-12-31 01:35 EST，
+即 **2026-12-30 收盘后、盘前之前的休市时段**）；盘中包（`*_open.*`）采集于同日美东 11:12–11:20
+常规交易时段（见 §6）。采集元数据：请求 URL、状态、字节数、耗时见
+`.tmp/us_capture_meta*.json`（gitignored，已随本说明复述关键项）。
 
 > **本机 Windows 无 IANA tzdata**（`zoneinfo_available: False`）：所有解析在采集与单测中均走
 > `market_time` 的 stdlib US/Eastern 回退分支；CI Linux 有 tzdata 时走 `ZoneInfo`，单测对两分支断言相同值。
@@ -17,8 +18,9 @@
 
 关键实测值（两源一致）：NVDA 136.67 / 昨收 140.11 / 量 158078705；东财 `f124=1798664400` =
 2026-12-30 16:00 EST；腾讯 field[30]=`2026-12-30 16:00:01`，BRK.B 为 `16:04:19`（盘后成交时间）。
-腾讯 field[35]=`USD`，field[36]/[37] 为美元成交额（**不乘 10000**）。腾讯 ETF 价格两位小数
-（SPY 高 736.98 vs 东财 736.976）。
+腾讯 field[35]=`USD`；**field[36] 为成交股数**（158078705，与东财 `f5` 同值）、**field[37] 为成交额（美元）**
+（NVDA 21665961235，与东财 `f6` 21680227584 同量级；A 股路径对 field[37] ×10000，美股不乘）。
+腾讯 ETF 价格两位小数（SPY 高 736.98 vs 东财 736.976）。
 
 ## 2. 搜索（suggest）
 
@@ -87,11 +89,39 @@
 
 ## 5. 未采集项（显式声明）
 
-- **盘中（open session）行情未采集**：采集时为美东 01:35，下一开盘 14:30 UTC。盘中包与收盘包结构相同
-  （仅时间戳/价格不同），阶段 1 不依赖；阶段 3 在实盘窗口补采并回归。
 - 429 / TLS / 5xx / 畸形行等业务边界包为 **synthetic**（`test_marketdata_providers.py` 中以
   `httpx.MockTransport` 构造并注明），不在本目录内。
 - 所有保存文件均为真实字节；无任何手工合成 fixture。
 - 行尾：仓库 `core.autocrlf=true` 且无 `.gitattributes`，Windows 检出时多行文本（如
   `tencent_us_quote_closed.txt`）的 LF 可能被转为 CRLF（与目录内既有 fixtures 一致）；解析器按
   `splitlines()` 容错，Linux CI 上为原始 LF。JSON 响应均为单行压缩体，不受影响。
+- 盘中包已于阶段 2 补采（见 §6）；**真实盘中经 MCP 端到端验收**（含 `USRequestGate` 限速、熔断、
+  两源切换在真实网络下的表现）仍留待阶段 3 实盘窗口执行。
+
+## 6. 盘中补采（阶段 2，2026-12-31 常规时段）
+
+采集时间 2026-12-31 **16:12–16:20 UTC（美东 11:12–11:20 EST，常规交易时段内）**，脚本
+`.tmp/capture_us_intraday.py`，元数据 `.tmp/us_capture_meta_open*.json`。全部为真实字节。
+
+| 文件 | 端点 / 请求 | 状态 | 摘要（采集时刻实测） |
+|---|---|---|---|
+| `eastmoney_us_ulist_open.json` | `push2.eastmoney.com/api/qt/ulist.np/get` `secids=105.NVDA,107.SPY` | 200（首次即成功） | NVDA 134.95 开 135.455 高 136.64 低 134.82 量 43719264；`f124=1798733575` = 2026-12-31 **11:12:55 EST**（盘中） |
+| `tencent_us_quote_open.txt` | `qt.gtimg.cn/q=usNVDA,usSPY` | 200, 704 B, GBK | NVDA field[30]=`2026-12-31 11:12:40` 价 135.01 量 43632293 额 5919710241 USD；SPY 11:12:39 价 722.06 |
+| `eastmoney_kline_us_nvda_open.json` | `push2his.eastmoney.com/.../kline/get` `secid=105.NVDA lmt=5` | 200（经 `50.push2his.eastmoney.com` 边缘主机，见下） | klines=5（12-24…**12-31**），当日盘中 bar：开 135.455 收 **135.025** 高 136.64 低 134.82 量 45046516 额 6110588672 |
+| `eastmoney_kline_us_spy_open.json` | 同上 `secid=107.SPY` | 200（apex 主机第 2 次重试成功，16:19:04 UTC） | 当日盘中 bar：开 728.34 收 **721.88** 高 729.18 低 721.79 量 11456476 额 8308334848 |
+| `tencent_kline_us_nvda_open.json` | `ifzq.gtimg.cn/appstock/app/usfqkline/get` `usNVDA.OQ,day,,,5,qfq` | 200 | qfqday=5（12-24…**12-31**），当日 bar 开 135.45 收 **134.95** 高 136.64 低 134.82 |
+| `tencent_kline_us_spy_open.json` | `usSPY.AM,day,,,5,qfq` | 200 | 当日 bar 开 728.30 收 **721.96** 高 729.18 低 721.91 |
+
+观察与结论：
+
+- **当日 bar 在盘中即出现在两源日 K 末尾**（日期 = 当天），且收盘价等于采集时刻的实时价；不同采集
+  时刻数值不同（NVDA：腾讯 134.95 @11:12 → 东财 135.025 @~11:19），而前一交易日 12-30 两源一致
+  （136.67）。这是 `finalized_through` 必须“只认 ET 16:05 之后写入的 bar”的直接证据
+  （`TestRealIntradayPacket` / `TestFinalizeOnlyFromWrittenBars` 锁定）。
+- 盘中行情两源时间戳相差 15 s（11:12:40 vs 11:12:55），价差 0.06 为真实时间差而非格式差；
+  成交量差 < 0.5%。东财 `open` 三位小数（135.455），腾讯两位（135.45）。
+- **`push2his.eastmoney.com` apex 主机在采集期间持续 `RemoteProtocolError: Server disconnected`**
+  （NVDA 连续 30+ 次失败，含 8 s 退避；同一时刻 `push2.eastmoney.com` 与腾讯均首次成功），
+  换用编号边缘主机 `50.push2his.eastmoney.com` 后立即 200；SPY 在 apex 第 2 次重试成功。
+  与阶段 1 记录一致：该阻断为按主机的 TLS 指纹滚动封锁，而非按 IP——真实盘中验收（阶段 3）
+  需覆盖此退化路径（重试 → 切备源）。

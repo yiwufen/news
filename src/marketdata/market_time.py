@@ -191,6 +191,24 @@ def us_kline_finalized(instant: datetime, trade_date: str | date) -> bool:
     return local.time() >= US_KLINE_FINALIZED_AT
 
 
+def us_kline_finalize_instant(trade_date: str | date) -> datetime:
+    """该交易日 bar 定稿时刻（ET 16:05）对应的 UTC 时刻。
+
+    16:05 本地永远不会落在 DST 切换点（切换发生在 01:00–03:00 本地），因此
+    回退分支以当日正午 UTC 判定 EDT/EST 即可得到 16:05 的正确偏移。
+    """
+    day = date.fromisoformat(trade_date) if isinstance(trade_date, str) else trade_date
+    hour, minute = US_KLINE_FINALIZED_AT.hour, US_KLINE_FINALIZED_AT.minute
+    zone = _lookup_zone()
+    if zone is not None:
+        return datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone).astimezone(_UTC)
+    if day.year < _US_DST_RULES_SINCE_YEAR:
+        raise ValueError(f"US/Eastern fallback DST rules only cover dates from {_US_DST_RULES_SINCE_YEAR}")
+    noon = datetime(day.year, day.month, day.day, 12, 0, tzinfo=_UTC)
+    offset = _fallback_us_eastern(noon).tzinfo
+    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=offset).astimezone(_UTC)
+
+
 __all__ = [
     "US_EASTERN_TZ_NAME",
     "US_KLINE_FINALIZED_AT",
@@ -200,6 +218,7 @@ __all__ = [
     "reset_zone_cache",
     "to_us_eastern",
     "us_expected_trade_date",
+    "us_kline_finalize_instant",
     "us_kline_finalized",
     "us_market_open",
     "us_today",

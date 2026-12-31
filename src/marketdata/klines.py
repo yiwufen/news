@@ -7,19 +7,22 @@
 更新，不触发重建。
 
 除权重拉要求全量序列；主源（东财）不可用时备源（腾讯）单次仅约 800
-根，若不足以覆盖现有本地序列则放弃重建并返回 warning，而不是把长短
-不一、复权基准不同的两段序列拼在一起。
+根，若不足以覆盖现有本地序列则放弃重建并返回 ``degraded: true`` +
+``warning``（复权保护：宁可返回带降级标记的旧序列，也不把长短不一、复权
+基准不同的两段序列拼在一起），TTL 命中期间降级标记持续可见。
 
-所有源失败时：本地有数据返回 ``degraded: true`` 的缓存结果，本地无
-数据返回结构化 ``error``（与行情侧 stale 契约一致，不静默降级）。
+所有源失败时：本地有数据返回 ``degraded: true`` 的缓存结果，本地无数据
+或请求区间与缓存无交集返回结构化 ``error``（与行情侧 stale 契约一致，
+不静默降级、不用 count=0 假装无历史）。
 
 美股（news#37 §4.2）：``get_history`` 先分 US/legacy，legacy 走原算法
 （保留 ``_beijing_today``、``_market_open_for`` 测试锚点）。US 走
 ``_get_us_history``：美东日期（``today_et`` / ``us_expected_trade_date``）、
-按 secid 的进程内 async 锁、TTL 限频刷新、收盘定稿（``finalized_through``）、
-腾讯有界冷启动（``limited``）与主源全量补齐、按 USD 精度容差的可信增量合并
-与全覆盖硬条件整段替换。元数据 ``history_us:{secid}`` 与有效 bars 在同一
-SQLite 事务提交。结果不添加新的 history 顶层键。
+按 secid 的进程内 async 锁、TTL 限频刷新（收盘后 16:05 定稿窗口内按盘中
+TTL 轮询）、收盘定稿（``finalized_through`` 只由本次实际写入且已过定稿点的
+bar 推进）、腾讯有界冷启动（``limited``）与主源全量补齐、按 USD 精度容差的
+可信增量合并与全覆盖硬条件整段替换。元数据 ``history_us:{secid}`` 与有效
+bars 在同一 SQLite 事务提交。结果不添加新的 history 顶层键。
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from typing import TYPE_CHECKING
 from src.marketdata.market_time import (
     to_us_eastern,
     us_expected_trade_date,
+    us_kline_finalize_instant,
     us_kline_finalized,
     us_today,
 )
@@ -66,6 +70,8 @@ _OVERLAP_CHECK_BARS = 2
 US_CLOSE_TOLERANCE = 0.005000001
 # US failover 全部失败后，每个 secid 缓存失败状态 10 秒（命中仍带 degraded）
 US_FAILURE_CACHE_SECONDS = 10.0
+# 收盘定稿窗口：16:05 刚过的目标 bar 待定稿时按盘中 TTL 轮询，超过此窗口回落到收盘 TTL
+US_FINALIZE_POLL_WINDOW_SECONDS = 300.0
 TENCENT_PROVIDER_NAME = "tencent"
 
 
@@ -114,6 +120,8 @@ class KlineService:
         self._us_refresh_at: dict[str, float] = {}
         self._us_backfill_at: dict[str, float] = {}
         self._us_fail_at: dict[str, float] = {}
+        # 最近一次未成功写入的原因（warning, errors），按 secid；TTL 命中期间持续带 degraded
+        self._us_last_failure: dict[str, tuple[str | None, list[str]]] = {}
         # 测试可注入的“当前时刻”与单调时钟（TTL / 失败缓存判定）
         self._now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
         self._mono: Callable[[], float] = time.monotonic
@@ -274,19 +282,81 @@ class KlineService:
         last_fail = self._us_fail_at.get(secid)
         return last_fail is not None and self._mono() - last_fail < US_FAILURE_CACHE_SECONDS
 
-    def _us_refresh_due(self, secid: str, now: datetime, *, closed_only: bool) -> bool:
-        """按 secid 的 TTL 限频；失败缓存期内不再盲拉（调用方据此带 degraded）。"""
+    def _record_us_failure(
+        self, secid: str, errors: list[str], *, warning: str | None = None
+    ) -> None:
+        """记录一次未成功写入：10 秒内不盲拉，TTL 命中期间持续带 degraded。"""
+        self._us_fail_at[secid] = self._mono()
+        self._us_last_failure[secid] = (warning, list(errors))
+
+    def _clear_us_failure(self, secid: str) -> None:
+        self._us_fail_at.pop(secid, None)
+        self._us_last_failure.pop(secid, None)
+
+    def _us_unavailable_error(
+        self,
+        secid: str,
+        errors: list[str],
+        *,
+        local_min: str | None,
+        local_max: str | None,
+        limited: bool,
+        range_text: str,
+    ) -> dict[str, object]:
+        """结构化不可用响应（绝不返回 count=0 假装无历史）。"""
+        if local_min is None:
+            # 本地完全没有缓存（空库的保守默认状态可能带 limited，但无序列可指）
+            return {
+                "error": (
+                    f"{secid} 所有日K源不可用，且本地无缓存；请稍后重试。"
+                    f"详情: {'; '.join(errors) or 'no provider attempted'}"
+                )
+            }
+        if limited:
+            return {
+                "error": (
+                    f"{secid} 本地仅有备源有限序列（{local_min}~{local_max}），"
+                    f"请求区间 {range_text} 无覆盖且主源日K源当前不可用；请稍后重试"
+                )
+            }
+        return {
+            "error": (
+                f"{secid} 日K源当前不可用，请求区间 {range_text} 内本地无缓存"
+                f"（本地仅有 {local_min}~{local_max}）；请稍后重试。"
+                f"详情: {'; '.join(errors) or 'no provider attempted'}"
+            )
+        }
+
+    def _us_refresh_ttl(
+        self, secid: str, now: datetime, pending_final_date: str | None
+    ) -> float:
+        """按 secid 的刷新 TTL：收盘定稿窗口内按盘中 TTL，其余按开盘状态。"""
+        base = quote_ttl_seconds(secid, self._settings, now=now)
+        if pending_final_date is None:
+            return base
+        try:
+            threshold = us_kline_finalize_instant(pending_final_date)
+        except ValueError:
+            return base
+        elapsed = (now - threshold).total_seconds()
+        if 0 <= elapsed <= US_FINALIZE_POLL_WINDOW_SECONDS:
+            return min(self._settings.quote_ttl_open, self._settings.quote_ttl_closed)
+        return base
+
+    def _us_refresh_due(
+        self, secid: str, now: datetime, *, pending_final_date: str | None = None
+    ) -> bool:
+        """按 secid 的 TTL 限频；失败缓存期内不再盲拉（调用方据此带 degraded）。
+
+        ``pending_final_date``：本地最新 bar 尚未定稿的日期；16:05 刚过的
+        定稿窗口内用盘中 TTL，使收盘版能及时落库而不是等满收盘 TTL。
+        """
         if self._us_in_failure_cache(secid):
             return False
         last = self._us_refresh_at.get(secid)
         if last is None:
             return True
-        ttl = (
-            self._settings.quote_ttl_closed
-            if closed_only
-            else quote_ttl_seconds(secid, self._settings, now=now)
-        )
-        return self._mono() - last >= ttl
+        return self._mono() - last >= self._us_refresh_ttl(secid, now, pending_final_date)
 
     def _us_backfill_due(self, secid: str) -> bool:
         last = self._us_backfill_at.get(secid)
@@ -305,6 +375,7 @@ class KlineService:
         target = min(effective_end, us_expected_trade_date(now).isoformat())
         degraded = False
         warning: str | None = None
+        range_text = f"{start or '最早'}~{effective_end}"
 
         if start is not None and start > effective_end:
             # 开始日在 effective_end 之后：合法空
@@ -316,16 +387,21 @@ class KlineService:
         state = await asyncio.to_thread(self._store.get_us_history_state, secid)
 
         if local_count == 0:
+            last_failure = self._us_last_failure.get(secid)
+            if self._us_in_failure_cache(secid) and last_failure is not None:
+                # 冷缓存：10 秒失败窗口内不重复盲拉（含排队等锁后到达的请求）
+                return self._us_unavailable_error(
+                    secid, last_failure[1], local_min=None, local_max=None,
+                    limited=state.limited, range_text=range_text,
+                )
             self._us_refresh_at[secid] = self._mono()
             bars, source, errors = await self._fetch_us_klines(secid, FULL_HISTORY_LMT)
             if bars is None:
-                self._us_fail_at[secid] = self._mono()
-                return {
-                    "error": (
-                        "所有日K源不可用，且本地无缓存；请稍后重试。"
-                        f"详情: {'; '.join(errors) or 'no provider attempted'}"
-                    )
-                }
+                self._record_us_failure(secid, errors)
+                return self._us_unavailable_error(
+                    secid, errors, local_min=None, local_max=None,
+                    limited=state.limited, range_text=range_text,
+                )
             if not bars:
                 return {"error": f"上游无 {secid} 的日K数据"}
             bars = [b for b in bars if b.trade_date <= today_et]
@@ -334,11 +410,12 @@ class KlineService:
             limited = source == TENCENT_PROVIDER_NAME
             new_state = USHistoryState(
                 limited=limited,
-                finalized_through=_finalized_through(bars[-1].trade_date, None, now, target),
+                finalized_through=_finalized_through([b.trade_date for b in bars], None, now, target),
             )
             await asyncio.to_thread(
                 self._store.insert_klines, bars, us_state=new_state
             )
+            self._clear_us_failure(secid)
             logger.info(
                 "domain=history operation=full provider=%s secid=%s bars=%d limited=%s",
                 source,
@@ -353,14 +430,17 @@ class KlineService:
             pending_final = state.finalized_through != local_max
             range_reaches_tail = effective_end >= local_max_s
             if range_reaches_tail and (local_max_s < target or pending_final):
-                if self._us_refresh_due(secid, now, closed_only=False):
+                if self._us_refresh_due(
+                    secid, now, pending_final_date=local_max_s if pending_final else None
+                ):
                     days = _days_between(local_max_s or target, target)
                     lmt = min(int(days * 1.6) + 30, FULL_HISTORY_LMT)
                     self._us_refresh_at[secid] = self._mono()
                     bars, source, errors = await self._fetch_us_klines(secid, lmt)
                     if bars is None:
-                        self._us_fail_at[secid] = self._mono()
+                        self._record_us_failure(secid, errors)
                         degraded = True
+                        warning = None
                         logger.warning(
                             "domain=history operation=incremental secid=%s failed: %s",
                             secid,
@@ -378,10 +458,28 @@ class KlineService:
                                 "secid=%s bars=%d action=%s",
                                 source, secid, len(bars), action,
                             )
-                    # 正常空响应：本地数据照常返回，不打降级标记
-                else:
-                    if self._us_in_failure_cache(secid):
+                            if action == "rebuild-skipped":
+                                # 复权保护拒绝了重建：缓存序列原样返回，但必须带降级标记
+                                self._record_us_failure(secid, [], warning=warning)
+                            else:
+                                self._clear_us_failure(secid)
+                    else:
+                        # 正常空响应：源已恢复；若此前是拉取失败（而非写入被拒）则解除降级
+                        last_failure = self._us_last_failure.get(secid)
+                        if last_failure is not None and last_failure[1]:
+                            self._clear_us_failure(secid)
+                    # 仍未成功写入（拉取失败 / 复权保护拒绝重建）：降级标记持续可见
+                    last_failure = self._us_last_failure.get(secid)
+                    if last_failure is not None:
                         degraded = True
+                        warning = last_failure[0]
+                else:
+                    last_failure = self._us_last_failure.get(secid)
+                    if last_failure is not None:
+                        # TTL 命中：上次未成功写入的状态持续可见，不假装已恢复
+                        degraded = True
+                        warning = last_failure[0]
+            # 请求区间不触及尾部：已完成的缓存 bar 原样返回
 
         # 备源有界序列：请求区间超出已知范围时按收盘 TTL 对主源发起一次全量补齐
         if state.limited:
@@ -402,17 +500,26 @@ class KlineService:
                         if _covers(full, local_dates, local_min or "", local_max or ""):
                             new_state = USHistoryState(
                                 limited=False,
-                                finalized_through=_finalized_through(full[-1].trade_date, state, now, target),
+                                finalized_through=_finalized_through([b.trade_date for b in full], state, now, target),
                             )
                             await asyncio.to_thread(
                                 self._store.replace_klines, secid, full, us_state=new_state
                             )
                             state = new_state
+                            degraded = False
+                            warning = None
+                            self._clear_us_failure(secid)
                             logger.info(
                                 "domain=history operation=backfill provider=%s secid=%s "
                                 "bars=%d limited_cleared=True",
                                 fsource, secid, len(full),
                             )
+                        else:
+                            self._record_us_failure(secid, _errors, warning=(
+                                "主源全量补齐未覆盖本地备源序列，本地序列保持不变"
+                            ))
+                    elif full is None:
+                        self._record_us_failure(secid, _errors)
                 if state.limited:
                     degraded = True
                     warning = (
@@ -423,14 +530,17 @@ class KlineService:
         bars = await asyncio.to_thread(
             self._store.select_klines, secid, start, effective_end
         )
-        if degraded and not bars and state.limited:
-            # 交集为空：不能用 count=0 假装无历史
-            return {
-                "error": (
-                    f"{secid} 本地仅有备源有限序列（{local_min}~{local_max}），"
-                    f"请求区间无覆盖且主源日K源当前不可用；请稍后重试"
-                )
-            }
+        if degraded and not bars:
+            # 交集为空：不能用 count=0 假装无历史（备源覆盖不足与双源故障文案分别准确）
+            last_failure = self._us_last_failure.get(secid)
+            return self._us_unavailable_error(
+                secid,
+                last_failure[1] if last_failure else [],
+                local_min=local_min,
+                local_max=local_max,
+                limited=state.limited,
+                range_text=range_text,
+            )
         return _format_result(secid, bars, limit, degraded=degraded, warning=warning)
 
     async def _merge_us_incremental(
@@ -445,7 +555,12 @@ class KlineService:
         local_max: str | None,
         local_count: int,
     ) -> tuple[str, str | None]:
-        """可信增量合并 / 全量重拉整段替换；返回 ``(action, warning)``。"""
+        """可信增量合并 / 全量重拉整段替换；返回 ``(action, warning)``。
+
+        定稿状态只依据**本次实际写入**的 bar 推进：增量包缺少目标日 bar
+        （只补了早期缺口）时保留待定稿，由 TTL 继续重试；本地盘中旧 bar
+        不能充当收盘证据。
+        """
         local_dates = await asyncio.to_thread(self._store.kline_dates, secid)
         newest_local = local_max or ""
         completed_overlap = (local_dates & {b.trade_date for b in bars}) - {newest_local}
@@ -471,10 +586,12 @@ class KlineService:
                 b for b in bars
                 if b.trade_date >= newest_local or b.trade_date not in local_dates
             ]
+            if not to_write:
+                return "merged", None  # 无新信息：状态原样保留
             new_state = USHistoryState(
                 limited=state.limited,
                 finalized_through=_finalized_through(
-                    max(bars[-1].trade_date, newest_local), state, now, target
+                    [b.trade_date for b in to_write], state, now, target
                 ),
             )
             await asyncio.to_thread(
@@ -491,17 +608,21 @@ class KlineService:
         if full and _covers(full, local_dates, local_min or "", local_max or ""):
             new_state = USHistoryState(
                 limited=fsource == TENCENT_PROVIDER_NAME,
-                finalized_through=_finalized_through(full[-1].trade_date, state, now, target),
+                finalized_through=_finalized_through([b.trade_date for b in full], state, now, target),
             )
             await asyncio.to_thread(
                 self._store.replace_klines, secid, full, us_state=new_state
             )
             return "replaced", None
         # 较短备源序列 / 重拉失败：原表不动，带 warning，不推进 finalized
+        if full is None:
+            reason = "全量重拉失败"
+        else:
+            reason = "备源覆盖不足（短于本地序列）"
         return (
             "rebuild-skipped",
-            "检测到复权基准不一致或无可验证重叠，但全量重拉失败或备源覆盖不足，"
-            "本地序列保持不变",
+            "检测到复权基准不一致或无可验证重叠，且"
+            f"{reason}，本地序列保持不变，当前数据可能未反映最新复权基准",
         )
 
     # ------------------------------------------------------------------
@@ -581,6 +702,13 @@ class KlineService:
                     break
                 if attempt < retries:
                     await asyncio.sleep(RETRY_BACKOFF_SECONDS)
+            except Exception as exc:
+                # 畸形包触发的非 ProviderError 异常：按不可重试 schema 失败切源
+                exc = ProviderError(provider.name, f"schema: unexpected {type(exc).__name__}: {exc}", retryable=False)
+                logger.warning("domain=history provider=%s unexpected error: %r", provider.name, exc)
+                errors.append(str(exc))
+                last_exc = exc
+                break
         return None, errors, False, last_exc
 
 
@@ -589,16 +717,31 @@ def _days_between(a: str, b: str) -> int:
 
 
 def _finalized_through(
-    last_date: str | None, prev: USHistoryState | None, now: datetime, target: str
+    written: str | Sequence[str] | None,
+    prev: USHistoryState | None,
+    now: datetime,
+    target: str,
 ) -> str | None:
-    """ET 16:05 后（或之后日期）收到的 target bar 视为定稿；只前进不后退。"""
+    """由**本次实际写入**的交易日中已过 ET 16:05 定稿点（且不晚于 target）的最新一根
+    推进 ``finalized_through``；只前进不后退。
+
+    只看实际写入的 bar：增量包缺少目标日、或当日仍是盘中 bar 时，本地旧盘中
+    bar 不能充当收盘证据，状态保持待定稿；冷启动包里已完成的更早交易日照常
+    记为定稿。
+    """
     finalized = prev.finalized_through if prev else None
-    if last_date is None:
+    dates: list[str] = []
+    if isinstance(written, str):
+        dates = [written]
+    elif written is not None:
+        dates = [d for d in written if isinstance(d, str)]
+    latest: str | None = None
+    for d in dates:
+        if d <= target and us_kline_finalized(now, d) and (latest is None or d > latest):
+            latest = d
+    if latest is None:
         return finalized
-    candidate = min(last_date, target)
-    if candidate >= target and us_kline_finalized(now, candidate):
-        finalized = candidate if finalized is None else max(finalized, candidate)
-    return finalized
+    return latest if finalized is None or latest > finalized else finalized
 
 
 def _covers(

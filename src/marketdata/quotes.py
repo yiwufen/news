@@ -546,6 +546,8 @@ class QuoteService:
         """带同源重试的单次源调用：临时性失败首试 + 0.3s 后重试 1 次；其余立即切源。
 
         返回 ``(fetched, errors, normal, last_exc)``；``normal`` 表示源正常响应。
+        非 ``ProviderError`` 的异常（解析器缺陷、畸形包触发的溢出等）按不可重试
+        schema 失败处理并计入熔断，绝不从 ``gather`` 冒出而丢掉同批正常行。
         """
         errors: list[str] = []
         last_exc: ProviderError | None = None
@@ -560,6 +562,12 @@ class QuoteService:
                     break
                 if attempt < retries:
                     await asyncio.sleep(RETRY_BACKOFF_SECONDS)
+            except Exception as exc:
+                exc = ProviderError(provider.name, f"schema: unexpected {type(exc).__name__}: {exc}", retryable=False)
+                logger.warning("domain=quote provider=%s unexpected error: %r", provider.name, exc)
+                errors.append(str(exc))
+                last_exc = exc
+                break
         return None, errors, False, last_exc
 
     def _write_cache(self, quotes: dict[str, Quote]) -> None:

@@ -81,6 +81,18 @@ def _num(v: object) -> float | None:
     return None
 
 
+def _as_object(payload: object, what: str) -> dict[str, Any]:
+    """顶层必须是 JSON 对象（HTTP 200 的 JSON 数组/标量按 schema 错误拒绝）。"""
+    if not isinstance(payload, dict):
+        raise ValueError(f"eastmoney {what} payload is not an object: {type(payload).__name__}")
+    return payload
+
+
+def _row_time(ts: int, tz: timezone) -> datetime:
+    """逐行时间转换；越界 epoch 在行级隔离（ValueError/OverflowError/OSError）。"""
+    return datetime.fromtimestamp(ts, tz=tz)
+
+
 def parse_quote_payload(
     payload: dict[str, Any], *, isolate_bad_rows: bool = False
 ) -> dict[str, Quote]:
@@ -92,12 +104,17 @@ def parse_quote_payload(
     A/H/指数口径（CST 时间）。
 
     ``isolate_bad_rows``（US 子批使用）：部分畸形 US 响应只隔离坏行并记录
-    日志，仍尝试备源补其缺口；全部行都畸形则为源失败。响应正常但 ``diff``
-    为空集合返回空 dict（区分无数据）。
+    日志，仍尝试备源补其缺口；全部行都畸形则为源失败。时间戳越界等
+    转换错误同样按行隔离。响应正常但 ``diff`` 为空集合返回空 dict（区分
+    无数据）；顶层不是对象、``data`` 不是对象为整体 schema 错误。
     """
+    _as_object(payload, "quote")
     if payload.get("rc") != 0:
         raise ValueError(f"eastmoney rc={payload.get('rc')}")
-    diff = (payload.get("data") or {}).get("diff")
+    data = payload.get("data")
+    if data is not None and not isinstance(data, dict):
+        raise ValueError("eastmoney quote data malformed")
+    diff = (data or {}).get("diff")
     if not isinstance(diff, list):
         raise ValueError("eastmoney diff missing")
 
@@ -130,6 +147,8 @@ def parse_quote_payload(
                 continue
             raise ValueError("eastmoney quote item missing f14/f124")
 
+        currency: Literal["CNY", "HKD", "USD"] | None
+        tz: timezone
         if us_row:
             secid = canonical_us_secid(f"{market}.{symbol}")
             if secid is None:
@@ -139,13 +158,25 @@ def parse_quote_payload(
                     continue
                 raise ValueError(f"eastmoney us quote code invalid: {symbol!r}")
             display = us_display_symbol(secid) or symbol
-            market_time = to_us_eastern(datetime.fromtimestamp(ts, tz=_UTC))
-            currency: Literal["CNY", "HKD", "USD"] | None = US_DOLLAR
+            currency = US_DOLLAR
+            tz = _UTC
         else:
             secid = f"{market}.{symbol}"
             display = symbol
-            market_time = datetime.fromtimestamp(ts, tz=_CST)
             currency = None
+            tz = _CST
+
+        try:
+            market_time = to_us_eastern(_row_time(ts, tz)) if us_row else _row_time(ts, tz)
+        except (ValueError, OverflowError, OSError) as exc:
+            # epoch 越界等转换错误：US 子批按行隔离，不让一行中断整批
+            if isolate_bad_rows:
+                bad_rows += 1
+                logger.warning(
+                    "eastmoney quote row %s isolated: bad f124 timestamp (%s)", secid, exc
+                )
+                continue
+            raise ValueError(f"eastmoney quote row {secid} bad timestamp: {exc}") from exc
 
         price = _num(item.get("f2"))
         pre_close = _num(item.get("f18"))
@@ -178,6 +209,7 @@ def parse_quote_payload(
 
 def parse_kline_payload(payload: dict[str, Any]) -> list[KlineBar]:
     """解析 push2his kline 响应（升序）。schema 不符时抛 ValueError。"""
+    _as_object(payload, "kline")
     data = payload.get("data")
     if not isinstance(data, dict):
         raise ValueError("eastmoney kline data missing")
@@ -214,8 +246,10 @@ def parse_us_kline_payload(payload: dict[str, Any], secid: str) -> list[KlineBar
 
     七列顺序日期/开/收/高/低/量/额；校验 ISO 交易日、有限数值、升序无重复。
     HTTP 错误、``rc!=0``、身份不符和畸形抛 ValueError（provider 转
-    ProviderError）；合法空数组返回 ``[]`` 交 US 服务继续尝试备源。
+    ProviderError）；合法空数组返回 ``[]`` 交 US 服务继续尝试备源。顶层不是
+    JSON 对象（如 HTTP 200 的数组）同样按 schema 错误拒绝。
     """
+    _as_object(payload, "us kline")
     if payload.get("rc") != 0:
         raise ValueError(f"eastmoney rc={payload.get('rc')}")
     data = payload.get("data")
@@ -290,6 +324,7 @@ def parse_suggest_payload(payload: dict[str, Any]) -> list[Instrument]:
     含 ETF 扩大覆盖；US 市场号若被归入其他 Classify 也排除。旧
     AStock/HK/Index 分支保持原判定；``Data:null`` 正常空结果。
     """
+    _as_object(payload, "suggest")
     table = payload.get("QuotationCodeTable")
     if not isinstance(table, dict):
         raise ValueError("eastmoney suggest table missing")
@@ -422,7 +457,7 @@ class EastMoneyProvider(QuoteProvider, HistoryProvider, SearchProvider):
         )
         try:
             return parse_quote_payload(payload)
-        except ValueError as exc:
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
             raise ProviderError(self.name, f"schema: {exc}") from exc
 
     async def _fetch_us_quotes(self, secids: list[str]) -> dict[str, Quote]:
@@ -446,7 +481,7 @@ class EastMoneyProvider(QuoteProvider, HistoryProvider, SearchProvider):
         )
         try:
             parsed = parse_quote_payload(payload, isolate_bad_rows=True)
-        except ValueError as exc:
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
             raise ProviderError(self.name, f"schema: {exc}", retryable=False) from exc
         wanted = set(canonical)
         extra = set(parsed) - wanted
@@ -473,7 +508,7 @@ class EastMoneyProvider(QuoteProvider, HistoryProvider, SearchProvider):
         )
         try:
             bars = parse_kline_payload(payload)
-        except ValueError as exc:
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
             raise ProviderError(self.name, f"schema: {exc}") from exc
         if bars and bars[0].secid != secid:
             raise ProviderError(
@@ -504,7 +539,7 @@ class EastMoneyProvider(QuoteProvider, HistoryProvider, SearchProvider):
         )
         try:
             return parse_us_kline_payload(payload, canonical)
-        except ValueError as exc:
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
             raise ProviderError(self.name, f"schema: {exc}", retryable=False) from exc
 
     async def fetch_suggest(self, query: str) -> list[Instrument]:
@@ -524,5 +559,5 @@ class EastMoneyProvider(QuoteProvider, HistoryProvider, SearchProvider):
         )
         try:
             return parse_suggest_payload(payload)
-        except ValueError as exc:
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
             raise ProviderError(self.name, f"schema: {exc}", retryable=False) from exc

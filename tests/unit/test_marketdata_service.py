@@ -26,6 +26,8 @@ from src.marketdata.providers.base import (
 )
 from src.marketdata.providers.eastmoney import EastMoneyProvider
 from src.marketdata.providers.tencent import TencentProvider
+from src.marketdata.quotes import QuoteOutcome
+from src.marketdata.universe import InstrumentResolver
 from src.marketdata.service import (
     MarketDataService,
     reset_service_singleton,
@@ -34,7 +36,6 @@ from src.marketdata.service import (
 from src.marketdata.store import MarketStore
 from src.marketdata.us_instruments import DEFAULT_US_INSTRUMENTS
 
-import time
 from datetime import datetime, timezone
 
 
@@ -285,6 +286,18 @@ def _hist(svc: MarketDataService, symbol: str, **kw: Any) -> dict[str, Any]:
     return cast(dict[str, Any], asyncio.run(svc.get_history(symbol, **kw)))
 
 
+class _StepClock:
+    """每次读取前进 ``step`` 秒的可控单调时钟（模拟本地查找/线程调度耗掉预算）。"""
+
+    def __init__(self) -> None:
+        self.t = 0.0
+        self.step = 0.0
+
+    def __call__(self) -> float:
+        self.t += self.step
+        return self.t
+
+
 class TestUsFacade:
     def _service(self, store: MarketStore, stub: StubEastMoney | None = None, tx: StubTencent | None = None) -> MarketDataService:
         return MarketDataService(
@@ -384,26 +397,122 @@ class TestUsFacade:
         search = _search(svc,"NVDX")
         assert search["candidates"][0]["secid"] == "107.NVDXY" and search["note"]
 
-    def test_suggest_timeout_keeps_ah_available_and_negative_cache(self, tmp_path: Path) -> None:
+    def test_suggest_budget_exhausted_before_upstream_never_calls_it(self, tmp_path: Path) -> None:
+        """本地查找耗尽预算（步进时钟）：上游零调用，A/H 仍可用，失败不进负缓存。"""
         store = MarketStore(tmp_path / "market.db")
         store.replace_instruments([Instrument("1.600519", "600519", 1, "贵州茅台", "GZMT", "stock")])
-        stub = StubEastMoney(hang=1.0)
-        svc = self._service(store, stub, StubTencent(quotes={"1.600519": _MO_Q}))
-        svc.resolver.suggest_budget = 0.05
-        t0 = time.monotonic()
+        stub = StubEastMoney()
+        clock = _StepClock()
+        resolver = InstrumentResolver(store, cast(SearchProvider, stub), suggest_budget=5.0, clock=clock)
+        svc = MarketDataService(
+            store, eastmoney=cast(EastMoneyProvider, stub), tencent=cast(TencentProvider, StubTencent(quotes={"1.600519": _MO_Q})),
+            list_provider=FailingList(), resolver=resolver,
+        )
+        clock.step = 10.0  # 每读一次时钟前进 10s：本地查找阶段就把 5s 预算耗尽
         outcome = asyncio.run(svc.get_quotes(["GZMT"]))
-        assert time.monotonic() - t0 < 0.8
         assert [q["secid"] for q in outcome.quotes] == ["1.600519"]  # 原 A/H 拼音能力保留
-        assert stub.suggest_calls == 1
-        # 失败的探测不进负缓存：再次调用仍会尝试在线
+        assert stub.suggest_calls == 0
+        search = _search(svc, "GZMT")
+        assert [c["secid"] for c in search["candidates"]] == ["1.600519"] and "unavailable" in search["note"]
+        assert stub.suggest_calls == 0
+        # 预算恢复后仍会尝试在线：跳过/失败不进负缓存；可信空才进负缓存
+        clock.step, clock.t = 0.0, 0.0
         asyncio.run(svc.get_quotes(["GZMT"]))
-        assert stub.suggest_calls == 2
-        # 成功空响应进负缓存：600s 内不再探测
-        stub_ok = StubEastMoney(suggest_map={"GZMT": []})
-        svc2 = self._service(store, stub_ok, StubTencent(quotes={"1.600519": _MO_Q}))
-        asyncio.run(svc2.get_quotes(["GZMT"]))
-        asyncio.run(svc2.get_quotes(["GZMT"]))
-        assert stub_ok.suggest_calls == 1
+        assert stub.suggest_calls == 1
+        asyncio.run(svc.get_quotes(["GZMT"]))
+        assert stub.suggest_calls == 1
+
+    def test_suggest_hanging_after_start_times_out_and_keeps_ah(self, tmp_path: Path) -> None:
+        """上游已开始执行后挂起（事件固定时序）：超预算即取消，A/H 照常，失败不进负缓存。"""
+        store = MarketStore(tmp_path / "market.db")
+        store.replace_instruments([Instrument("1.600519", "600519", 1, "贵州茅台", "GZMT", "stock")])
+        started = asyncio.Event()
+        cancelled = [0]
+
+        class HangingStub(StubEastMoney):
+            async def fetch_suggest(self, query: str) -> list[Instrument]:
+                self.suggest_calls += 1
+                started.set()
+                try:
+                    await asyncio.sleep(3600)
+                except asyncio.CancelledError:
+                    cancelled[0] += 1
+                    raise
+                return []
+
+        stub = HangingStub()
+        svc = self._service(store, stub, StubTencent(quotes={"1.600519": _MO_Q}))
+        svc.resolver.suggest_budget = 0.5  # 远大于本地 SQLite 查找耗时，只在挂起后到期
+
+        async def run() -> QuoteOutcome:
+            task = asyncio.ensure_future(svc.get_quotes(["GZMT"]))
+            await asyncio.wait_for(started.wait(), 5.0)  # 上游确实已开始
+            return await asyncio.wait_for(task, 5.0)
+
+        outcome = asyncio.run(run())
+        assert [q["secid"] for q in outcome.quotes] == ["1.600519"]
+        assert stub.suggest_calls == 1 and cancelled[0] == 1  # 挂起调用被取消
+        search = _search(svc, "GZMT")
+        assert [c["secid"] for c in search["candidates"]] == ["1.600519"] and "unavailable" in search["note"]
+        assert stub.suggest_calls == 2 and cancelled[0] == 2  # 失败不进负缓存：再次调用仍尝试在线并再次取消
+
+    def test_cold_search_keeps_legacy_online_list_order_while_quote_picks_exact(self, tmp_path: Path) -> None:
+        """盲审 P2-4：冷启动搜索不缩窄原 A/H 在线候选列表；quote/history 仍精确优先。"""
+        store = MarketStore(tmp_path / "market.db")
+        hk1 = Instrument("116.00700", "00700", 116, "腾讯控股", "TXKG", "stock")
+        hk2 = Instrument("116.80700", "80700", 116, "腾讯控股-R", "TXKGR", "stock")
+        a_share = Instrument("1.600869", "600869", 1, "远东股份", "YDGF", "stock")
+        pypl = Instrument("105.PYPL", "PYPL", 105, "PayPal", None, "stock")  # 非种子 ticker
+        stub = StubEastMoney(suggest_map={"腾讯控股": [hk1, hk2], "80700": [hk2, hk1, a_share], "PYPL": [hk1, pypl]})
+        svc = self._service(store, stub)
+        # 名称：基线 search_stocks 返回上游顺序去重后的全部候选
+        assert [c["secid"] for c in _search(svc, "腾讯控股")["candidates"]] == ["116.00700", "116.80700"]
+        # 纯数字（旧显式查询，冷库）：全部非 US 候选按上游顺序展示，US 永不混入
+        assert [c["secid"] for c in _search(svc, "80700")["candidates"]] == ["116.80700", "116.00700", "1.600869"]
+        # 裸代码有精确 US（冷库）：搜索精确在前、旧域候选在后
+        assert [c["secid"] for c in _search(svc, "PYPL")["candidates"]] == ["105.PYPL", "116.00700"]
+        # quote/history：名称/代码精确唯一即可解析，绝不被列表歧义拖累
+        assert asyncio.run(svc.resolve_one("腾讯控股")) == hk1
+        assert asyncio.run(svc.resolve_one("80700")) == hk2
+        assert asyncio.run(svc.resolve_one("PYPL")) == pypl
+        assert stub.suggest_calls == 3  # 三次搜索各一次；精确项已回写，单标的解析完全离线
+        # 同样输入在 quote 入口冷库下也只取精确项（对照搜索的列表）
+        fresh = MarketStore(tmp_path / "cold.db")
+        svc2 = self._service(fresh, StubEastMoney(suggest_map={"80700": [hk2, hk1, a_share]}))
+        assert asyncio.run(svc2.resolve_one("80700")) == hk2
+
+    def test_explicit_us_queries_stay_strict_in_search(self, tmp_path: Path) -> None:
+        store = MarketStore(tmp_path / "market.db")
+        tlt = Instrument("105.TLT", "TLT", 105, "美国国债20年+ETF-iShares", None, "etf")
+        zm, etf1 = Instrument("105.ZM", "ZM", 105, "Zoom", None, "stock"), Instrument("105.ZMD", "ZMD", 105, "ProShares Zoom", None, "etf")
+        stub = StubEastMoney(suggest_map={"TLT": [tlt], "ZM": [zm, etf1, _GME]})
+        svc = self._service(store, stub)
+        assert _search(svc, "106.TLT")["candidates"] == []  # 错误市场：显式 secid 不回退
+        assert [c["secid"] for c in _search(svc, "ZM")["candidates"]] == ["105.ZM"]  # 裸代码冷库有精确 US：不展示模糊 US（ETF/同前缀）
+        assert [c["secid"] for c in _search(svc, "ZM.US")["candidates"]] == ["105.ZM"]  # .US 形式：只认精确 US
+        assert [c["secid"] for c in _search(svc, "NVDA")["candidates"]] == ["105.NVDA"]  # 种子精确本地命中：完全离线
+        assert stub.suggest_queries == ["TLT", "ZM"]  # 本地命中不再打上游
+
+    def test_us_compact_restores_legacy_pinyin_on_trusted_empty_and_failure(self, tmp_path: Path) -> None:
+        """盲审 P2-5：US 紧凑写法未命中任何 US ticker 时，原 A 股拼音候选不因在线状态丢失。"""
+        cn = Instrument("1.600519", "600519", 1, "贵州茅台", "USABC", "stock")
+        store = MarketStore(tmp_path / "market.db")
+        store.upsert_instrument(cn)
+        # 可信空：完整 USABC 与剥前缀 ABC 都在线返回空
+        svc = self._service(store, StubEastMoney(suggest_map={"USABC": [], "ABC": []}), StubTencent(quotes={"1.600519": _MO_Q}))
+        assert [c["secid"] for c in _search(svc, "USABC")["candidates"]] == ["1.600519"]
+        assert [q["secid"] for q in asyncio.run(svc.get_quotes(["USABC"])).quotes] == ["1.600519"]
+        resolved = asyncio.run(svc.resolve_one("USABC"))
+        assert isinstance(resolved, Instrument) and resolved.secid == "1.600519"
+        assert "error" in _hist(svc, "USABC")  # 历史入口同样解析到旧域（桩无日K → 结构化 error）
+        # 在线故障：同样恢复旧候选并带未验证说明
+        failing = StubEastMoney(fail=True)
+        svc2 = self._service(store, failing)
+        search = _search(svc2, "USABC")
+        assert [c["secid"] for c in search["candidates"]] == ["1.600519"] and search["note"]
+        assert isinstance(asyncio.run(svc2.resolve_one("USABC")), Instrument)
+        # 真实以 US 开头的 US ticker 不受影响：USO 走种子快捷完全离线
+        assert [c["secid"] for c in _search(svc, "USO")["candidates"]] == ["107.USO"]
 
     def test_us_provider_chain_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         em, tx = EastMoneyProvider(), TencentProvider()

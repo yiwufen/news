@@ -12,14 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
 import pytest
 
-from src.marketdata.market_time import reset_zone_cache
+from src.marketdata.market_time import reset_zone_cache, us_kline_finalized, us_market_open
 from src.marketdata.models import Instrument
 from src.marketdata.providers.eastmoney import (
     EastMoneyProvider,
@@ -44,6 +44,8 @@ from src.marketdata.providers.us_http import (
     parse_retry_after,
     us_get,
 )
+from src.marketdata.quotes import AllSourcesUnavailable, MarketDataSettings, QuoteService
+from src.marketdata.store import MarketStore
 from src.marketdata.symbols import US_MARKETS
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "marketdata"
@@ -528,9 +530,10 @@ class TestTencentUsRealPackets:
         mixed = body("~".join(bad_ccy)) + 'v_usSPY="' + _load_text("tencent_us_quote_closed.txt", "gbk").split('v_usSPY="')[1]
         quotes = parse_tencent_quotes(mixed, {"105.NVDA": "usNVDA", "107.SPY": "usSPY"})
         assert set(quotes) == {"107.SPY"}
-        # 一条 US 行都没有 → 正常空（不是源失败）
+        # 一条 US 行都没有但正文是协议文本（v_pv_none_match）→ 正常空（不是源失败）
         assert parse_tencent_quotes('v_pv_none_match="1";\n', {"105.NVDA": "usNVDA"}) == {}
-        assert parse_tencent_quotes("", {"105.NVDA": "usNVDA"}) == {}
+        with pytest.raises(ValueError, match="not protocol"):
+            parse_tencent_quotes("", {"105.NVDA": "usNVDA"})  # 空正文不是合法空
         assert parse_tencent_quotes(body("~".join(fields)), {"105.NVDA": "usNVDA", "107.SPY": "usSPY"})["105.NVDA"].price == pytest.approx(136.67)
 
     def test_quote_us_none_values(self) -> None:
@@ -864,3 +867,260 @@ class TestUsHttpHelpers:
 
         asyncio.run(run())
         asyncio.run(run())  # 跨事件循环复用同一 gate
+
+
+class TestUsIntradayRealPackets:
+    """阶段 2 补采：2026-12-31 美东 11:12（常规时段盘中）两源真实原包（见 us_capture_notes.md §6）。"""
+
+    def test_intraday_ulist_and_tencent_quote(self) -> None:
+        quotes = parse_quote_payload(_load_json("eastmoney_us_ulist_open.json"), isolate_bad_rows=True)
+        nvda = quotes["105.NVDA"]
+        assert nvda.price == pytest.approx(134.95) and nvda.open == pytest.approx(135.455)  # 盘中 open 三位小数
+        assert nvda.market_time.isoformat() == "2026-12-31T11:12:55-05:00"
+        assert us_market_open(nvda.market_time) is True  # 盘中：TTL 走 quote_ttl_open
+        tx = parse_tencent_quotes(_load_text("tencent_us_quote_open.txt", "gbk"), {"105.NVDA": "usNVDA", "107.SPY": "usSPY"})
+        tx_nvda = tx["105.NVDA"]
+        assert tx_nvda.market_time.isoformat() == "2026-12-31T11:12:40-05:00"  # 比东财早 15s
+        assert tx_nvda.price == pytest.approx(135.01) and tx_nvda.open == pytest.approx(135.45)
+        assert tx_nvda.volume == pytest.approx(43632293) and tx_nvda.amount == pytest.approx(5919710241.0)  # 股数 / 美元，不乘 10000
+        # 盘中两源价差为真实时间差（0.06），量级一致
+        assert abs(cast(float, tx_nvda.price) - cast(float, nvda.price)) < 0.1
+        assert abs(cast(float, tx_nvda.volume) - cast(float, nvda.volume)) / cast(float, nvda.volume) < 0.005
+        spy = tx["107.SPY"]
+        assert spy.price == pytest.approx(722.06) and spy.high == pytest.approx(729.18) == quotes["107.SPY"].high
+
+    def test_intraday_tencent_kline_carries_unfinished_today_bar(self) -> None:
+        for name, secid, close, open_ in (("tencent_kline_us_nvda_open.json", "105.NVDA", 134.95, 135.45), ("tencent_kline_us_spy_open.json", "107.SPY", 721.96, 728.30)):
+            bars = parse_tencent_klines(_load_json(name), secid, 5)
+            assert [b.trade_date for b in bars] == ["2026-12-24", "2026-12-28", "2026-12-29", "2026-12-30", "2026-12-31"]
+            assert (bars[-1].close, bars[-1].open) == (close, open_) and bars[-1].amount == 0.0
+            assert us_kline_finalized(datetime(2026, 12, 31, 16, 12, tzinfo=timezone.utc), "2026-12-31") is False  # 盘中未定稿
+            assert us_kline_finalized(datetime(2026, 12, 31, 21, 5, tzinfo=timezone.utc), "2026-12-31") is True
+
+    def test_intraday_eastmoney_kline_carries_unfinished_today_bar(self) -> None:
+        em_nvda = parse_us_kline_payload(_load_json("eastmoney_kline_us_nvda_open.json"), "105.NVDA")
+        em_spy = parse_us_kline_payload(_load_json("eastmoney_kline_us_spy_open.json"), "107.SPY")
+        for bars, secid in ((em_nvda, "105.NVDA"), (em_spy, "107.SPY")):
+            assert len(bars) == 5 and bars[-1].trade_date == "2026-12-31"
+            assert all(b.secid == secid for b in bars)
+            assert bars[-1].amount > 0 and bars[-1].volume > 0  # 盘中 bar 带实时量额
+        last = em_nvda[-1]
+        # 盘中 bar：开 135.455（三位小数）、收 135.025 为采集时刻的实时价
+        assert (last.open, last.close, last.high, last.low) == (135.455, 135.025, 136.64, 134.82)
+        assert last.volume == 45046516.0 and last.amount == 6110588672.0
+        assert em_spy[-1].close == 721.88 and em_spy[-1].open == 728.34
+        # 两源盘中日 K 同一交易日集合；当日 bar 数值因采集时点不同而不同（真实盘中漂移）
+        tx_nvda = parse_tencent_klines(_load_json("tencent_kline_us_nvda_open.json"), "105.NVDA", 5)
+        assert [b.trade_date for b in tx_nvda] == [b.trade_date for b in em_nvda]
+        assert tx_nvda[-1].close == 134.95 != last.close == 135.025
+        # 盘中已完成的昨日（12-30）bar 两源一致
+        assert (tx_nvda[-2].close, em_nvda[-2].close) == (136.67, 136.67)
+
+
+# ---------------------------------------------------------------------------
+# news#37 阶段 2（盲审 P1-1 / P1-5 / P2-1 / P2-3 回归）
+# ---------------------------------------------------------------------------
+
+
+def _mutated_ulist(**changes: object) -> dict[str, Any]:
+    import copy
+
+    payload = copy.deepcopy(cast(dict[str, Any], _load_json("eastmoney_us_ulist_closed.json")))
+    row = next(r for r in cast(list[dict[str, Any]], payload["data"]["diff"]) if r["f12"] == "NVDA")
+    row.update(changes)
+    return payload
+
+
+class TestEastMoneyMalformedPackets:
+    def test_out_of_range_timestamp_row_is_isolated_not_fatal(self) -> None:
+        payload = _mutated_ulist(f124=10 ** 30)
+        quotes = parse_quote_payload(payload, isolate_bad_rows=True)
+        assert set(quotes) == {"107.SPY", "105.QQQ", "106.BRK_B", "105.TLT"}  # 只隔离 NVDA 行
+        with pytest.raises(ValueError, match="bad timestamp"):
+            parse_quote_payload(payload)  # 旧域严格：整包失败，且不是 OverflowError 冒出
+        negative = _mutated_ulist(f124=-(10 ** 30))
+        assert "105.NVDA" not in parse_quote_payload(negative, isolate_bad_rows=True)
+        # 全部行都坏时间 → 源失败
+        import copy
+
+        all_bad = copy.deepcopy(payload)
+        for r in cast(list[dict[str, Any]], all_bad["data"]["diff"]):
+            r["f124"] = 10 ** 30
+        with pytest.raises(ValueError, match="all 5 rows malformed"):
+            parse_quote_payload(all_bad, isolate_bad_rows=True)
+
+    @pytest.mark.parametrize(
+        "fn",
+        [
+            lambda: parse_quote_payload(cast(Any, [])),
+            lambda: parse_quote_payload(cast(Any, "x")),
+            lambda: parse_quote_payload({"rc": 0, "data": []}),
+            lambda: parse_us_kline_payload(cast(Any, []), "105.NVDA"),
+            lambda: parse_us_kline_payload(cast(Any, [1, 2, 3]), "105.NVDA"),
+            lambda: parse_kline_payload(cast(Any, [])),
+            lambda: parse_suggest_payload(cast(Any, [])),
+        ],
+    )
+    def test_non_object_payloads_are_schema_errors(self, fn) -> None:
+        with pytest.raises(ValueError, match="not an object|malformed"):
+            fn()
+
+    def test_provider_maps_non_object_to_non_retryable_provider_error(self) -> None:
+        transport, _ = _mock([httpx.Response(200, json=[]), httpx.Response(200, json=[]), httpx.Response(200, json=[])])
+        provider = EastMoneyProvider(transport=transport, gate=USRequestGate(min_interval=0.0))
+        for call in (
+            lambda: provider.fetch_quotes(["105.NVDA"]),
+            lambda: provider.fetch_klines("105.NVDA", lmt=30),
+            lambda: provider.fetch_suggest("NVDA"),
+        ):
+            with pytest.raises(ProviderError) as exc:
+                asyncio.run(call())
+            assert exc.value.retryable is False and exc.value.counts_toward_breaker is True
+            assert "not an object" in str(exc.value)
+
+    def test_provider_maps_overflow_row_to_isolation(self) -> None:
+        transport, _ = _mock([httpx.Response(200, json=_mutated_ulist(f124=10 ** 30))])
+        provider = EastMoneyProvider(transport=transport, gate=USRequestGate(min_interval=0.0))
+        quotes = asyncio.run(provider.fetch_quotes(["105.NVDA", "107.SPY"]))
+        assert set(quotes) == {"107.SPY"}  # 坏行被隔离，不冒出 OverflowError
+
+
+class TestTencentNonProtocolBody:
+    @pytest.mark.parametrize("body", ["<html>upstream unavailable</html>", "", "\n", "garbage without protocol", 'v_usNVDA'])
+    def test_non_protocol_body_is_schema_error(self, body: str) -> None:
+        with pytest.raises(ValueError, match="not protocol"):
+            parse_tencent_quotes(body, {"105.NVDA": "usNVDA"})
+
+    def test_none_match_marker_is_legitimate_empty(self) -> None:
+        assert parse_tencent_quotes('v_pv_none_match="1";\n', {"105.NVDA": "usNVDA"}) == {}
+        assert parse_tencent_quotes('v_pv_none_match="1";\r\n', {"105.NVDA": "usNVDA"}) == {}
+
+    def test_legacy_ah_path_classification_unchanged(self) -> None:
+        # A/H 请求遇非协议正文：原本就是 ValueError("no parsable rows")，分类与消息都不变
+        with pytest.raises(ValueError, match="no parsable rows"):
+            parse_tencent_quotes("<html>down</html>", {"1.600519": "sh600519"})
+        with pytest.raises(ValueError, match="no parsable rows"):
+            parse_tencent_quotes('v_pv_none_match="1";', {"1.600519": "sh600519", "116.00700": "hk00700"})
+        # 真实 A 股包解析结果不变（CST 时间、万元成交额换算为元、无 currency 键）
+        q = parse_tencent_quotes((FIXTURES / "tencent_sh.txt").read_text(encoding="utf-8"), {"1.600519": "sh600519"})["1.600519"]
+        assert q.amount == pytest.approx(184922 * 10000) and q.market_time.isoformat().startswith("2026-09-21T11:24:07+08:00")
+        assert q.currency is None and "currency" not in q.to_dict()
+
+    def test_provider_maps_html_to_non_retryable_error_and_breaker_counts(self, tmp_path: Path) -> None:
+        transport, _ = _mock([_gbk("<html>upstream unavailable</html>")])
+        provider = TencentProvider(transport=transport, gate=USRequestGate(min_interval=0.0))
+        with pytest.raises(ProviderError) as exc:
+            asyncio.run(provider.fetch_quotes(["105.NVDA"]))
+        assert exc.value.retryable is False and "not protocol" in str(exc.value)
+        # 经 QuoteService：不再被记为源成功，无快照 → sources_unavailable；有快照 → stale
+        from tests.unit.test_marketdata_quotes import FlippableProvider
+
+        store = MarketStore(tmp_path / "tencent-html.db")
+        store.replace_instruments([Instrument("105.NVDA", "NVDA", 105, "英伟达", None, "stock")])
+        legacy_p, legacy_b = FlippableProvider("p"), FlippableProvider("b")
+        service = QuoteService(
+            store, [legacy_p, legacy_b],
+            MarketDataSettings(quote_ttl_open=0.0, quote_ttl_closed=0.0, retries_per_source=0),
+            us_providers=[provider],
+        )
+        with pytest.raises(AllSourcesUnavailable):
+            asyncio.run(service.get_quotes(["NVDA"]))
+        assert service._us_breakers["tencent"].is_open() is False  # 单次失败不熔断，但已计入
+
+
+class TestUsGetTotalBudget:
+    @pytest.mark.skipif(not hasattr(asyncio, "start_server"), reason="needs asyncio TCP server")
+    def test_slow_drip_response_is_cut_by_total_deadline(self) -> None:
+        async def drip(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            for _ in range(12):  # 每 25ms 一个字节：分阶段读超时（.15s）永远不触发
+                writer.write(b"x")
+                await writer.drain()
+                await asyncio.sleep(0.025)
+            writer.close()
+            await writer.wait_closed()
+
+        async def run() -> tuple[float, ProviderError, int]:
+            gate = USRequestGate(min_interval=0.0)
+            async with await asyncio.start_server(drip, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    started = asyncio.get_running_loop().time()
+                    with pytest.raises(ProviderError) as exc:
+                        await us_get(client, gate, f"http://127.0.0.1:{port}", provider="p", timeout=0.15)
+                    return asyncio.get_running_loop().time() - started, exc.value, gate.inflight("127.0.0.1")
+
+        elapsed, exc, inflight = asyncio.run(run())
+        assert exc.retryable is True and "total budget" in str(exc)
+        assert elapsed < 0.35  # 取得槽后整次请求受 timeout 总时限约束（旧实现约 0.43s 才返回 200）
+        assert inflight == 0  # 槽位已释放
+
+    def test_queue_wait_budget_is_separate_from_request_deadline(self) -> None:
+        # 排队预算在 gate 内；排队成功后请求仍享有完整 timeout
+        gate = USRequestGate(min_interval=0.0, max_inflight=1, max_queue_wait=5.0)
+        transport, _ = _mock([httpx.Response(200, json={"ok": True})])
+        async def holder() -> None:
+            await gate.acquire("push2.eastmoney.com", provider="eastmoney")
+
+        async def run() -> httpx.Response:
+            hold = asyncio.ensure_future(holder())
+            await asyncio.sleep(0)
+            task = asyncio.ensure_future(
+                us_get(httpx.AsyncClient(transport=transport), gate, "https://push2.eastmoney.com/x", provider="eastmoney", timeout=0.5)
+            )
+            await asyncio.sleep(0.05)
+            gate.release("push2.eastmoney.com")
+            resp = await task
+            await hold
+            return resp
+
+        resp = asyncio.run(run())
+        assert resp.status_code == 200
+
+
+class TestGateWaiterHandoff:
+    def test_woken_waiter_cancelled_hands_slot_to_next(self) -> None:
+        gate = USRequestGate(min_interval=0.0, max_inflight=1, max_queue_wait=0.1)
+        acquired: list[str] = []
+
+        async def run() -> None:
+            await gate.acquire("probe", provider="test")
+            first = asyncio.ensure_future(gate.acquire("probe", provider="test"))
+            second = asyncio.ensure_future(gate.acquire("probe", provider="test"))
+            await asyncio.sleep(0)
+            gate.release("probe")  # 唤醒 first
+            first.cancel()  # first 恢复执行前被取消：slot 必须转交给 second
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            await asyncio.wait_for(second, 1.0)  # 旧实现：inflight=0 却排队到 0.1s 超时
+            acquired.append("second")
+            assert gate.inflight("probe") == 1
+            gate.release("probe")
+
+        asyncio.run(run())
+        assert acquired == ["second"]
+
+    def test_requeue_after_lost_race_keeps_single_deadline(self) -> None:
+        clock = [0.0]
+        gate = USRequestGate(min_interval=0.0, max_inflight=1, max_queue_wait=100.0, clock=lambda: clock[0])
+        order: list[str] = []
+
+        async def run() -> None:
+            await gate.acquire("probe", provider="holder")
+            queued = asyncio.ensure_future(gate.acquire("probe", provider="queued"))
+            await asyncio.sleep(0)
+            clock[0] = 99.9  # 假时钟：已排队 99.9s（deadline=100）
+            gate.release("probe")  # 唤醒 queued
+            # 竞争：queued 恢复前，后来者直接抢到空 slot
+            await gate.acquire("probe", provider="racer")
+            order.append("racer")
+            with pytest.raises(ProviderError) as exc:
+                await asyncio.wait_for(queued, 1.0)  # 旧实现递归 acquire 会重算 deadline=99.9+100 而挂住
+            assert "queue wait exceeded" in str(exc.value)
+            order.append("queued-timeout")
+            gate.release("probe")
+
+        asyncio.run(run())
+        assert order == ["racer", "queued-timeout"]
