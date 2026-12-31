@@ -30,7 +30,7 @@ from src.marketdata.providers.base import (
 from src.marketdata.providers.eastmoney import EastMoneyProvider, parse_suggest_payload
 from src.marketdata.providers.tencent import TencentProvider
 from src.marketdata.quotes import QuoteOutcome
-from src.marketdata.universe import InstrumentResolver
+from src.marketdata.universe import DEFAULT_INDICES, InstrumentResolver
 from src.marketdata.service import (
     MarketDataService,
     reset_service_singleton,
@@ -478,16 +478,16 @@ class TestUsFacade:
         assert [c["secid"] for c in _search(svc, "80700")["candidates"]] == ["116.80700", "116.00700", "1.600869"]
         assert [c["secid"] for c in _search(svc, "腾讯控股")["candidates"]] == ["116.00700", "116.80700"]
         assert [c["secid"] for c in _search(svc, "PYPL")["candidates"]] == ["105.PYPL", "116.00700"]
-        assert stub.suggest_calls == 6  # 六次搜索各一次（旧域候选不回写；非种子精确 US 的重复搜索在线补旧域候选）
+        assert stub.suggest_calls == 5  # 六次搜索：旧域各在线一次且不回写；重复的裸代码搜索由进程内候选缓存复用，不再询问
         # quote/history：名称/代码精确唯一即可解析，绝不被列表歧义拖累
         assert asyncio.run(svc.resolve_one("腾讯控股")) == hk1
         assert asyncio.run(svc.resolve_one("80700")) == hk2
         assert asyncio.run(svc.resolve_one("PYPL")) == pypl
-        assert stub.suggest_calls == 8  # 旧域解析各在线一次并回写；精确 US 已由搜索回写，离线即可解析
+        assert stub.suggest_calls == 7  # 旧域解析各在线一次并回写；精确 US 已由搜索回写，离线即可解析
         assert asyncio.run(svc.resolve_one("腾讯控股")) == hk1
         assert asyncio.run(svc.resolve_one("80700")) == hk2
         assert asyncio.run(svc.resolve_one("PYPL")) == pypl
-        assert stub.suggest_calls == 8  # 解析已回写：重复解析完全离线
+        assert stub.suggest_calls == 7  # 解析已回写：重复解析完全离线
         # 同样输入在 quote 入口冷库下也只取精确项（对照搜索的列表）
         fresh = MarketStore(tmp_path / "cold.db")
         svc2 = self._service(fresh, StubEastMoney(suggest_map={"80700": [hk2, hk1, a_share]}))
@@ -764,3 +764,75 @@ class TestUsSearchPersistence:
         _search(svc, "腾讯控股")
         _search(svc, "80700")
         assert store.get_instrument("116.00700") is None and store.get_instrument("116.80700") is None
+
+    def test_repeated_bare_code_search_keeps_candidates_without_requerying(self, tmp_path: Path) -> None:
+        """复核4 P2-1：精确 US 回写后的重复裸代码搜索由进程内候选缓存补齐旧域候选，三次一致；旧域候选不落库。"""
+        clock = [0.0]
+        store = MarketStore(tmp_path / "repeat.db")
+        online = self._online_gme()
+        resolver = InstrumentResolver(store, cast(SearchProvider, online), clock=lambda: clock[0])
+        lists = []
+        for now in (0.0, 0.1, 0.2):
+            clock[0] = now
+            lists.append([c.secid for c in asyncio.run(resolver.lookup("GME", for_search=True)).candidates])
+        assert lists == [["106.GME", "116.08188"]] * 3
+        assert online.calls == ["GME"]  # 只有首次在线；之后命中缓存（含已确认空结果的语义）
+        assert store.get_instrument("116.08188") is None and store.get_instrument("185.GME") is None
+        clock[0] = 601.0  # TTL 过期 → 再次在线确认，列表不变
+        assert [c.secid for c in asyncio.run(resolver.lookup("GME", for_search=True)).candidates] == ["106.GME", "116.08188"]
+        assert online.calls == ["GME", "GME"]
+        # 空结果同样被记住：非种子精确 US 没有旧域伴随项时，重复搜索不再询问
+        hk_only = Instrument("105.ZM", "ZM", 105, "Zoom", None, "stock")
+        online2 = StubEastMoney(suggest_map={"ZM": [hk_only]})
+        store2 = MarketStore(tmp_path / "repeat2.db")
+        resolver2 = InstrumentResolver(store2, cast(SearchProvider, online2))
+        for _ in range(3):
+            assert [c.secid for c in asyncio.run(resolver2.lookup("ZM", for_search=True)).candidates] == ["105.ZM"]
+        assert online2.suggest_calls == 1
+
+    @pytest.mark.parametrize("secid,symbol,name", [("100.HSI", "HSI", "恒生指数"), ("100.HSTECH", "HSTECH", "恒生科技指数")])
+    def test_cached_legacy_index_search_stays_offline(self, tmp_path: Path, secid: str, symbol: str, name: str) -> None:
+        """复核4 P2-2：已确认的旧域指数（非 US）本地精确搜索不发 suggest，也不混入旧域伴随项。"""
+        index = Instrument(secid, symbol, 100, name, symbol, "index")
+        store = MarketStore(tmp_path / "index.db")
+        store.replace_instruments(DEFAULT_INDICES)
+        companion = Instrument("116.02833", "02833", 116, "伴随港股", None, "stock")
+        stub = StubEastMoney(suggest_map={symbol: [index, companion]})
+        svc = MarketDataService(
+            store, eastmoney=cast(EastMoneyProvider, stub), tencent=cast(TencentProvider, StubTencent()), list_provider=FailingList()
+        )
+        assert [c["secid"] for c in _search(svc, symbol)["candidates"]] == [secid]
+        assert [c["secid"] for c in _search(svc, symbol)["candidates"]] == [secid]
+        assert stub.suggest_calls == 0
+        resolved = asyncio.run(svc.resolve_one(symbol))
+        assert isinstance(resolved, Instrument) and resolved.secid == secid and resolved.asset_type == "index"
+
+    def test_exact_chinese_us_name_search_persists_and_resolves_offline_after_restart(self, tmp_path: Path) -> None:
+        """复核4 P2-3：精确中文名命中已验证的未入种美股 → 回写；重复搜索列表不变；断网重开后按 secid 解析报价与日K。"""
+        db = tmp_path / "name.db"
+        store = MarketStore(db)
+        online = self._online_gme()
+        resolver = InstrumentResolver(store, cast(SearchProvider, online))
+        first = [c.secid for c in asyncio.run(resolver.lookup("游戏驿站", for_search=True)).candidates]
+        assert "106.GME" in first and len(first) > 1  # 全部候选与顺序原样展示
+        persisted = store.get_instrument("106.GME")
+        assert persisted is not None and persisted.symbol == "GME" and persisted.market == 106
+        assert store.get_instrument("116.08188") is None and store.get_instrument("185.GME") is None  # 旧域 / 其他候选不回写
+        assert [c.secid for c in asyncio.run(resolver.lookup("游戏驿站", for_search=True)).candidates] == first
+        assert online.calls == ["游戏驿站"]  # 重复搜索：本地精确命中 + 进程内其余候选缓存
+        # 断网 + 重开 SQLite + 重建 service：按已返回的精确 secid 查报价和日 K
+        reopened = MarketStore(db)
+        offline = StubEastMoney(fail=True, quotes={"106.GME": _quote("106.GME")})
+        svc = MarketDataService(
+            reopened, eastmoney=cast(EastMoneyProvider, offline), tencent=cast(TencentProvider, StubTencent()), list_provider=FailingList()
+        )
+        assert asyncio.run(svc.resolve_one("106.GME")) == persisted
+        assert [q["secid"] for q in asyncio.run(svc.get_quotes(["106.GME"])).quotes] == ["106.GME"]
+        assert "Unknown symbol" not in str(_hist(svc, "106.GME").get("error", ""))
+        assert offline.suggest_calls == 0
+        # 旧域精确中文名不回写（对照）
+        legacy_store = MarketStore(tmp_path / "legacy-name.db")
+        hk = Instrument("116.00700", "00700", 116, "腾讯控股", "TXKG", "stock")
+        legacy_resolver = InstrumentResolver(legacy_store, cast(SearchProvider, StubEastMoney(suggest_map={"腾讯控股": [hk]})))
+        assert [c.secid for c in asyncio.run(legacy_resolver.lookup("腾讯控股", for_search=True)).candidates] == ["116.00700"]
+        assert legacy_store.get_instrument("116.00700") is None

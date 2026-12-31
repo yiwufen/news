@@ -42,6 +42,7 @@ from src.marketdata.models import Instrument
 from src.marketdata.providers.base import ProviderError
 from src.marketdata.providers.sina import NODE_CN_STOCKS
 from src.marketdata.symbols import (
+    canonical_us_secid,
     display_to_request_code,
     has_share_class_suffix,
     is_us_market,
@@ -228,6 +229,15 @@ def _us_only(items: list[Instrument]) -> list[Instrument]:
 _US_SEED_SECIDS = frozenset(i.secid for i in DEFAULT_US_INSTRUMENTS)
 
 
+def _verified_us(inst: Instrument) -> bool:
+    """在线候选的 US 身份已验证：US 市场码且 secid 与 ``market.symbol`` 的规范形态一致。
+
+    suggest 解析层已按白名单过滤（UsStock / 市场码 / 代码一致），这里是对
+    “高置信精确 US 候选才回写”的最后一道守卫；旧域、模糊候选一律不算。
+    """
+    return is_us_market(inst.market) and canonical_us_secid(f"{inst.market}.{inst.symbol}") == inst.secid
+
+
 def _dedup(items: Sequence[Instrument]) -> list[Instrument]:
     """按 secid 去重并保持首次出现次序。"""
     seen: OrderedDict[str, Instrument] = OrderedDict()
@@ -403,6 +413,39 @@ class _NegativeCache:
         return len(self._entries)
 
 
+class _SearchExtrasCache:
+    """搜索路径与本地精确项一同展示的其余候选的进程内 TTL 缓存（含已确认空结果），限 key 数、最旧淘汰。
+
+    只用于让重复的裸代码搜索与首次冷库搜索展示一致；**不落库**。
+    """
+
+    def __init__(self, ttl: float, max_keys: int, clock: Callable[[], float]) -> None:
+        self._ttl = ttl
+        self._max = max_keys
+        self._clock = clock
+        self._entries: OrderedDict[str, tuple[float, list[Instrument]]] = OrderedDict()
+
+    def get(self, key: str) -> list[Instrument] | None:
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        expiry, items = entry
+        if expiry <= self._clock():
+            self._entries.pop(key, None)
+            return None
+        self._entries.move_to_end(key)
+        return list(items)
+
+    def set(self, key: str, items: list[Instrument]) -> None:
+        self._entries[key] = (self._clock() + self._ttl, list(items))
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max:
+            self._entries.popitem(last=False)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
 class _CallContext:
     """单次工具调用共享：suggest 预算、并发上限与同词请求复用。"""
 
@@ -475,8 +518,8 @@ class InstrumentResolver:
         self.suggest_max_concurrency = suggest_max_concurrency
         self._clock = clock
         self._negative = _NegativeCache(negative_ttl, negative_max_keys, clock)
-        # 搜索路径对“非种子、已缓存的精确 US”仍在线补旧域候选；同词在 TTL 内不重复询问
-        self._search_refreshed = _NegativeCache(negative_ttl, negative_max_keys, clock)
+        # 搜索路径为“非种子、已缓存的精确 US”附带展示的其余候选（含已确认空），TTL 内复用、不落库
+        self._search_extras = _SearchExtrasCache(negative_ttl, negative_max_keys, clock)
 
     @property
     def provider(self) -> SearchProvider | None:
@@ -647,27 +690,47 @@ class InstrumentResolver:
             return _failed_lookup(note_search)
         return InstrumentLookup([], used_online=True, note=note_search)
 
-    async def _search_legacy_refresh(
-        self, ctx: _CallContext, exact: Instrument
-    ) -> InstrumentLookup | None:
-        """搜索路径：本地已有非种子的精确 US 时，在线补齐同词的旧域非 US 候选。
+    async def _search_with_extras(
+        self,
+        ctx: _CallContext,
+        exact: Instrument,
+        *,
+        key: str,
+        query: str,
+        compute: Callable[[list[Instrument]], list[Instrument]],
+    ) -> InstrumentLookup:
+        """搜索路径：本地已有非种子的精确 US 时，补齐与其一同展示的其余候选。
 
-        使重复搜索与首次冷库搜索的候选展示一致；只展示、不回写旧域候选。
-        在线故障或同词 TTL 内已刷新过时返回 ``None``（调用方按本地精确项离线返回）。
+        候选（含已确认空）缓存在进程内 TTL 内复用，使重复搜索（精确项已回写后）
+        与首次冷库搜索的候选展示一致；只展示、不落库。在线故障且无缓存时只返回
+        本地精确项。
         """
-        symbol = exact.symbol
-        if self._search_refreshed.hit(symbol):
-            return None
-        results = await ctx.suggest(display_to_request_code(symbol) or symbol)
-        if results is None:
-            return None
-        self._search_refreshed.set(symbol)
-        legacy = _dedup([
-            r for r in results if not is_us_secid(r.secid) and r.secid != exact.secid
+        extras = self._search_extras.get(key)
+        if extras is None:
+            results = await ctx.suggest(query)
+            if results is None:
+                return InstrumentLookup([exact])
+            extras = compute(results)
+            self._search_extras.set(key, extras)
+        return InstrumentLookup(
+            [exact] + extras, used_online=True, force_ambiguous=bool(extras)
+        )
+
+    @staticmethod
+    def _legacy_search_candidates(
+        results: list[Instrument], *, exclude: Instrument
+    ) -> list[Instrument]:
+        """裸代码搜索附带展示的旧域非 US 候选（上游顺序去重，排除已持有的精确项）。"""
+        return _dedup([
+            r for r in results if not is_us_secid(r.secid) and r.secid != exclude.secid
         ])
-        if not legacy:
-            return None
-        return InstrumentLookup([exact] + legacy, used_online=True, force_ambiguous=True)
+
+    @staticmethod
+    def _other_search_candidates(
+        results: list[Instrument], *, exclude: Instrument
+    ) -> list[Instrument]:
+        """名称搜索附带展示的其余候选（上游顺序去重，排除已持有的精确项，含 US 同前缀项）。"""
+        return [r for r in _dedup(results) if r.secid != exclude.secid]
 
     async def _resolve_bare_code(
         self,
@@ -681,12 +744,19 @@ class InstrumentResolver:
         exact_local = [i for i in local if i.symbol == symbol]
 
         if len(local) == 1 and exact_local:
-            if for_search and exact_local[0].secid not in _US_SEED_SECIDS:
-                # 搜索：非种子的本地精确 US（多为此前在线确认后回写）仍在线补旧域
-                # 候选，保持与首次冷库搜索一致的候选展示；quote/history 与种子完全离线
-                refreshed = await self._search_legacy_refresh(ctx, exact_local[0])
-                if refreshed is not None:
-                    return refreshed
+            if (
+                for_search
+                and exact_local[0].secid not in _US_SEED_SECIDS
+                and is_us_market(exact_local[0].market)
+            ):
+                # 搜索：非种子的本地精确 US（多为此前在线确认后回写）补旧域候选，
+                # 保持与首次冷库搜索一致的候选展示；已确认的旧域精确项（A/H/指数）、
+                # 种子、quote/history 完全离线
+                return await self._search_with_extras(
+                    ctx, exact_local[0], key=symbol,
+                    query=display_to_request_code(symbol) or symbol,
+                    compute=lambda results: self._legacy_search_candidates(results, exclude=exact_local[0]),
+                )
             # 完整 ticker 的本地精确项：完全离线，拼音路径抢不走
             return InstrumentLookup(local)
         if len(local) >= 2:
@@ -724,13 +794,13 @@ class InstrumentResolver:
         if lookup.candidates:
             if for_search:
                 # 搜索是候选展示：精确 US 在前，旧域非 US 候选按上游顺序跟在后
-                # （冷启动不缩窄原 A/H 在线列表）；quote/history 仍只取精确项
-                legacy = [
-                    r for r in results
-                    if not is_us_secid(r.secid) and r.secid not in {c.secid for c in lookup.candidates}
-                ]
+                # （冷启动不缩窄原 A/H 在线列表）；quote/history 仍只取精确项。
+                # 唯一精确时把附带候选（含空）存入进程内缓存，供回写后的重复搜索复用
+                legacy = self._legacy_search_candidates(results, exclude=lookup.candidates[0])
+                if len(lookup.candidates) == 1:
+                    self._search_extras.set(symbol, legacy)
                 return InstrumentLookup(
-                    lookup.candidates + _dedup(legacy), used_online=True,
+                    lookup.candidates + legacy, used_online=True,
                     force_ambiguous=lookup.force_ambiguous,
                 )
             return lookup
@@ -772,16 +842,36 @@ class InstrumentResolver:
     ) -> InstrumentLookup:
         """名称查询：quote/history 精确优先；搜索按上游顺序展示全部在线候选（旧契约）。
 
-        搜索路径不精确择一、不回写：重复搜索与首次展示一致（与基线一致），
-        本地未命中时每次都询问上游。
+        搜索路径不精确择一：重复搜索与首次展示一致（与基线一致），本地未命中时
+        每次都询问上游；唯一精确命中且 US 身份已验证的候选回写，旧域不回写。
         """
         if local:
+            if (
+                for_search
+                and len(local) == 1
+                and _verified_us(local[0])
+                and local[0].secid not in _US_SEED_SECIDS
+            ):
+                # 搜索：已回写的精确 US 名称命中本地，补齐首次搜索时的其余候选
+                return await self._search_with_extras(
+                    ctx, local[0], key=pq.raw, query=pq.raw,
+                    compute=lambda results: self._other_search_candidates(results, exclude=local[0]),
+                )
             return InstrumentLookup(local)
         results = await ctx.suggest(pq.raw)
         if results is None:
             return _failed_lookup()
         if for_search:
-            # 搜索是候选展示：不因唯一名称精确命中而折叠掉其余相关候选
+            # 搜索是候选展示：不因唯一名称精确命中而折叠掉其余相关候选。
+            # 唯一精确命中且 US 身份已验证（如未入种美股的精确中文名）→ 回写，
+            # 断网 / 重开后可按 secid 离线解析（阶段 0B §2.3）；旧域精确名、
+            # 模糊候选不回写
+            picked = pick_suggest_result(pq.raw, results)
+            if isinstance(picked, Instrument) and _verified_us(picked):
+                await self._cache_online(picked)
+                self._search_extras.set(
+                    pq.raw, self._other_search_candidates(results, exclude=picked)
+                )
             return InstrumentLookup(
                 _dedup(results), used_online=True, force_ambiguous=len(results) > 1
             )
