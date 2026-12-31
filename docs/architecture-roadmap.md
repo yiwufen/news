@@ -21,9 +21,9 @@
 |---|---|---|---|---|---|
 | **阶段 0** | 契约单源 + 可观测基线 | `news` + `fin-trace` | 2~3 日 | 已完成 | `contracts/v1/` 机器可读契约 + 双端 CI 锁死；`mcp_call_log` 迁出主库并补齐 `caller_id` / `cache_hit` / `degraded` / 分段耗时 |
 | **阶段 1** | `news` 高并发加固与防雪崩 | `news` | 1~1.5 周 | 已完成 | Embedding/Reranker 在线连接池 + 429 快速熔断降级；`VectorIndex` 不可变快照；`corpus_version` 字节有界 LRU + Singleflight；分泳道并发隔离 + 多租户令牌桶限流 |
-| **阶段 2** | 确定性同步平面（双平面解耦） | `news` + `fin-trace` | 1~2 周 | 待开始 | `/api/sync/v1/*` 游标增量事件与直连边端点；`fin-trace` V3.0 告别 31 天按天轮询并打通 Phase 4 间接关联；透传 `edge_role`/`edge_scope` |
-| **阶段 3** | 实体主数据锚定 + 行情融通 | `news` + `fin-trace` | 2 周 | 待开始 | `Entity` 锚定 `marketdata/instruments`（补 `short_name`/`secid`）；`fin-trace` 外层对话路由与公司档案接入行情工具 |
-| **阶段 4** | 信源升维与抽取契约收紧 | `news` + `fin-trace` | 2~3 周 | 待开始 | 接入交易所公告（带真实 `source.url` 与代码）；`entities[].role` 收敛为受控闭集；产品端反馈回流到 `eval` |
+| **阶段 2** | 确定性同步平面（双平面解耦） | `news` + `fin-trace` | 1~2 周 | 已完成 | `/api/sync/v1/*` 游标增量事件与直连边端点；`fin-trace` V3.0 告别 31 天按天轮询并打通 Phase 4 间接关联；透传 `edge_role`/`edge_scope` |
+| **阶段 3** | 实体主数据锚定 + 行情融通 | `news` + `fin-trace` | 2 周 | 已完成 | `Entity` 锚定 `marketdata/instruments`（补 `short_name`/`secid`）；轻量化实体搜索 `/api/sync/v1/entities/search`；`fin-trace` 接入行情工具 |
+| **阶段 4** | 信源升维与抽取契约收紧 | `news` + `fin-trace` | 2~3 周 | 进行中（`news` 侧已落地） | 接入巨潮资讯（CNINFO）与港交所披露易（HKEXnews）交易所公告（带真实 `source.url` 与 `tickers`）；`entities[].role` 收敛为 7 值受控闭集；打通 `/api/sync/v1/feedback` 与 `eval/` 导出闭环；美股行情可行性评估已落档（[us-marketdata-feasibility.md](./design-issues/us-marketdata-feasibility.md)） |
 | **阶段 5** | 存储收敛与水平扩展（预案） | `news` | 按需 | 预案 | 命中红线阈值后，迁至 PostgreSQL + `pgvector` + Redis、读写拆机、自建推理池、`knowledge-mcp` 无状态多副本 |
 
 ---
@@ -109,8 +109,10 @@
 - `fin-trace` 对话外层路由器与公司档案页接入 `search_stocks` / `get_stock_quotes` / `get_stock_history`，实现"行情快路径 + K 线事件锚点"。
 
 ### 阶段 4：信源升维与抽取契约收紧
-- 接入交易所公告（巨潮资讯 / HKEXnews），补齐 `source.url` 与精确 `tickers`。
-- `entities[].role` 收敛为受控词表（明确区分核心当事方与 `mentioned_only`）；打通 `fin-trace` 用户反馈到 `news` 评估集的回流通道。
+- [x] 接入交易所公告（巨潮资讯 CNINFO / 港交所披露易 HKEXnews），打通 `news_articles -> RawDocument -> KnowledgeUnit` 全链路真实 `source.url` 与精确 `tickers`。
+- [x] `entities[].role` 收敛为 7 值受控闭集（`actor`/`target`/`counterparty`/`regulator`/`insider`/`mentioned_only`/`unknown`），明确区分核心当事方与 `mentioned_only`，并升级 `contracts/v1/kg-contract.json` 至 `1.3.0`。
+- [x] 打通 `/api/sync/v1/feedback`（独立 `data/feedback.db`）与 `scripts/export_feedback_to_eval.py` 评估回流闭环。
+- [x] 完成美股正股及主要 ETF 行情可行性评估并落档至 [`docs/design-issues/us-marketdata-feasibility.md`](./design-issues/us-marketdata-feasibility.md)（美股行情代码实现拆分至后续独立 PR）。
 
 ### 阶段 5：存储收敛与集群化（按阈值触发）
 - **触发阈值（命中任一即启动）**：持续在线流量 > 30 QPS；单机 3.8GB 内存常驻 > 80%；数据量突破 20 万 KU / 10 万实体；或需要多实例高可用。

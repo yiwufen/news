@@ -134,9 +134,32 @@ identifiers 字段填写规范（严格）：
 → entities: [{"mention": "比亚迪股份", "entity_type": "Company", "identifiers": {"ticker": "1211.HK"}}]
 
 原文："美联储主席鲍威尔表示将继续关注通胀数据"
-→ entities: [{"mention": "美联储", "entity_type": "Organization", "identifiers": {}},
-              {"mention": "鲍威尔", "entity_type": "Person", "identifiers": {}}]
+→ entities: [{"mention": "美联储", "entity_type": "Organization", "role": "regulator", "identifiers": {}},
+              {"mention": "鲍威尔", "entity_type": "Person", "role": "insider", "identifiers": {}}]
   "美联储主席"是角色描述，不是标识符。
+# 实体角色标注规范（严格）
+每个抽取出的实体都必须标注 role，只能从以下 6 个受控闭集值中选择（禁止输出 unknown 或自由文本）：
+- actor：事件主导发起方、行为实施者、公告披露主体、交易买方/投资方/减持发起方、评级发布机构
+- target：事件直接作用对象、被投资/被收购/被处罚/被诉讼/被评级主体、或发生股价/风险异动的直接标的
+- counterparty：双向/多边协议、战略合作、合资设立、供货采购、竞争或诉讼中的对等合作方/交易对手方
+- regulator：行使监管、处罚、问询、立案、审批、制裁或宏观政策制定职能的政府/交易所/司法/监管机构
+- insider：核心上市公司的实控人、控股股东、董监高、核心管理人员或子公司关联方
+- mentioned_only：仅作为行业参照、同业对比、背景说明、行情联动或媒体引述被顺带提及，不是本事件的直接当事方
+
+判定优先级（从高到低，命中即停）：
+1. 仅作对比/背景/引述顺带提及，非事件直接当事方 → mentioned_only
+2. 行使监管/审批/处罚/政策/制裁公权力的机构（证监会/交易所/美联储/商务部等）→ regulator
+3. 实控人/大股东/董监高/自然人高管（围绕公司治理/持股/发言出现）→ insider
+4. 明确被动承受影响、被收购/被投资/被处罚/被评级/股价异动的直接标的 → target
+5. 与主体并列签约、战略合作、合资、供货、诉讼对抗的对等方 → counterparty
+6. 主动发起事件、发布公告/业绩/产品/战略、发起交易或表态的核心主体 → actor
+
+角色示例：
+- 单主体公告："宁德时代披露2026年半年度业绩预告" → 宁德时代(actor)
+- 投资收购："腾讯斥资4亿美元投资快手" → 腾讯(actor), 快手(target)
+- 监管处罚："中国证监会对某公司出具警示函" → 中国证监会(regulator), 某公司(target)
+- 高管变动："某公司董事长张某辞职" → 某公司(actor), 张某(insider)
+- 行业对比："比亚迪发布新一代电池，业内人士对比宁德时代技术路线" → 比亚迪(actor), 宁德时代(mentioned_only)
 # 关系抽取规范（严格）
 如果陈述中包含实体间的明确互动或关联，请在 relation_hints 中提取：
 1. subject_mention 与 object_mention 必须是你在 entities 列表中提取的精确 mention（一字不差）。
@@ -232,6 +255,7 @@ unit_type 只能是以下类型之一，不要使用其他值。不要使用 ann
 1. 每条 relation_hint 的 subject_mention 和 object_mention 必须在 entities 列表中精确出现
 2. evidence.text 必须是正文的原文片段（逐字匹配，不可改写或总结）
 3. unit_type 必须是上述枚举值之一
+4. 每个实体必须填写 role，且只能从 6 个闭集值（actor/target/counterparty/regulator/insider/mentioned_only）中选择
 # 输出要求
 - 只输出一个 JSON 对象，格式为 {"knowledge_units": [...]}
 - knowledge_units 可以为空列表
@@ -243,7 +267,7 @@ EXTRACTION_TOOL_SCHEMA: dict[str, Any]
 
 def _build_extraction_tool_schema() -> dict[str, Any]:
     """Build tool schema with enum constraints for classification fields."""
-    from src.schemas.enums import UnitType
+    from src.schemas.enums import EXTRACTION_ENTITY_ROLES, UnitType
 
     ku_schema = KnowledgeUnit.model_json_schema()
     defs = ku_schema.get("$defs", {})
@@ -260,9 +284,21 @@ def _build_extraction_tool_schema() -> dict[str, Any]:
     defs["EntityRef"]["properties"]["mention"]["minLength"] = 2
     defs["RelationHint"]["properties"]["relation_type"]["enum"] = relation_type_enum
 
+    entity_ref_props = defs["EntityRef"]["properties"]
+    entity_ref_props["role"] = {
+        "type": "string",
+        "enum": list(EXTRACTION_ENTITY_ROLES),
+        "description": (
+            "实体在本陈述中的参与角色（受控闭集，必填）："
+            "actor=核心发起/披露主体，target=直接受动/标的方，"
+            "counterparty=对等合作/交易对手，regulator=监管/政策/司法机构，"
+            "insider=核心公司实控人/股东/高管/关联方，mentioned_only=仅顺带提及/行业对比参照。"
+        ),
+    }
+    defs["EntityRef"]["required"] = ["mention", "entity_type", "role"]
+
     # Inject identifiers field description: constrain to stable machine-matchable
     # identifiers (ticker/isin/uscc), forbid natural-language role descriptions.
-    entity_ref_props = defs["EntityRef"]["properties"]
     entity_ref_props.setdefault("identifiers", {})
     entity_ref_props["identifiers"]["description"] = (
         "机器可匹配的稳定唯一标识。键名为标识类型，仅允许 ticker/isin/uscc/cusip/wkn，"
@@ -316,10 +352,22 @@ def build_extraction_prompt(
 ) -> str:
     """Build the extraction prompt for one raw document with optional entity context."""
     payload = doc.model_dump(mode="json")
+    meta_parts = [
+        f"doc_id: {payload['doc_id']}",
+        f"title: {payload['title']}",
+        f"source: {payload['source_name']}",
+    ]
+    if payload.get("source_type"):
+        meta_parts.append(f"source_type: {payload['source_type']}")
+    if payload.get("market"):
+        meta_parts.append(f"market: {payload['market']}")
+    if payload.get("tickers"):
+        meta_parts.append(f"tickers: {', '.join(payload['tickers'])}")
+
     parts = [
         f"## 参考时间（published_at）\n{payload['published_at']}\n",
         f"## 正文\n{payload['content']}\n",
-        f"## 文档信息\ndoc_id: {payload['doc_id']} | title: {payload['title']} | source: {payload['source_name']}\n",
+        f"## 文档信息\n{' | '.join(meta_parts)}\n",
     ]
     if entity_context:
         parts.append(build_entity_context_section(entity_context))
@@ -435,11 +483,46 @@ class KnowledgeExtractor:
                     self._normalize_unit_payload_time(unit, context)
                     for unit in units_payload
                 ]
-                # Normalize unit_type to canonical vocabulary
-                from src.schemas.enums import normalize_unit_type
+                # Enforce authoritative source fields & normalize unit_type / entity roles
+                from src.schemas.enums import (
+                    normalize_unit_type,
+                    resolve_extracted_entity_role,
+                )
+
                 for unit in normalized_units_payload:
-                    if isinstance(unit, dict) and "unit_type" in unit:
+                    if not isinstance(unit, dict):
+                        continue
+                    # System-owned source fields: unconditionally overwrite so
+                    # LLM omissions or hallucinated URLs can never leak through.
+                    unit["source"] = {
+                        "doc_id": document.doc_id,
+                        "source_name": document.source_name,
+                        "url": document.url,
+                    }
+                    if "unit_type" in unit:
                         unit["unit_type"] = normalize_unit_type(unit["unit_type"]).value
+
+                    raw_entities = unit.get("entities")
+                    raw_hints = unit.get("relation_hints") or []
+                    if isinstance(raw_entities, list):
+                        for entity_dict in raw_entities:
+                            if not isinstance(entity_dict, dict):
+                                continue
+                            resolved_role = resolve_extracted_entity_role(
+                                entity_dict.get("role"),
+                                mention=str(entity_dict.get("mention") or ""),
+                                entity_type=entity_dict.get("entity_type"),
+                                identifiers=entity_dict.get("identifiers")
+                                if isinstance(entity_dict.get("identifiers"), dict)
+                                else None,
+                                unit_type=unit.get("unit_type"),
+                                source_type=document.source_type,
+                                doc_tickers=document.tickers,
+                                all_entities=raw_entities,
+                                relation_hints=raw_hints if isinstance(raw_hints, list) else [],
+                            )
+                            entity_dict["role"] = resolved_role.value
+
                 units = [
                     KnowledgeUnit.model_validate(unit)
                     for unit in normalized_units_payload

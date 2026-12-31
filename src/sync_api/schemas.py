@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -16,9 +16,12 @@ from src.knowledge_base import (
     SourceRef,
     TimeRef,
 )
+from src.schemas.enums import EntityRoleValue
 
 DirectRelationType = Literal["OWNERSHIP", "GOVERNANCE", "COMMERCIAL", "RISK"]
 RelationDirection = Literal["outgoing", "incoming"]
+FeedbackLabel = Literal["useful", "noise", "wrong_attribution"]
+FeedbackStatus = Literal["pending", "reviewed", "exported", "rejected"]
 EntityMatchReason = Literal[
     "secid_exact",
     "identifier_exact",
@@ -168,3 +171,68 @@ class EntitySearchResponse(BaseModel):
     offset: int
     has_more: bool
     corpus_version: int
+
+
+class FeedbackCreateRequest(BaseModel):
+    """Request payload for submitting downstream KU feedback."""
+
+    ku_id: str = Field(min_length=1, max_length=64)
+    label: FeedbackLabel
+    external_id: str | None = Field(default=None, min_length=1, max_length=128)
+    entity_id: str | None = Field(default=None, min_length=1, max_length=64)
+    cluster_id: str | None = Field(default=None, min_length=1, max_length=64)
+    expected_role: str | None = None
+    expected_entity_id: str | None = Field(default=None, min_length=1, max_length=64)
+    reason_code: str | None = Field(default=None, max_length=64)
+    comment: str | None = Field(default=None, max_length=500)
+    source_context: dict[str, Any] = Field(default_factory=dict)
+    submitted_at: str | None = None
+
+
+class FeedbackCreateResponse(BaseModel):
+    """Response payload for feedback creation or idempotent replay."""
+
+    feedback_id: str
+    ku_id: str
+    entity_id: str | None = None
+    cluster_id: str | None = None
+    label: FeedbackLabel
+    expected_role: EntityRoleValue | None = None
+    expected_entity_id: str | None = None
+    reason_code: str | None = None
+    status: FeedbackStatus
+    deduplicated: bool = False
+    created_at: str
+
+
+class FeedbackRecordItem(BaseModel):
+    """Stored feedback record returned by GET /api/sync/v1/feedback."""
+
+    feedback_id: str
+    caller_id: str
+    external_id: str | None = None
+    ku_id: str
+    entity_id: str | None = None
+    cluster_id: str | None = None
+    label: FeedbackLabel
+    expected_role: EntityRoleValue | None = None
+    expected_entity_id: str | None = None
+    reason_code: str | None = None
+    comment: str | None = None
+    source_context: dict[str, Any] = Field(default_factory=dict)
+    status: FeedbackStatus
+    submitted_at: str | None = None
+    created_at: str
+    exported_at: str | None = None
+
+
+class FeedbackListResponse(BaseModel):
+    """Paginated feedback query response."""
+
+    items: list[FeedbackRecordItem]
+    count: int
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+    summary_by_label: dict[str, int] = Field(default_factory=dict)

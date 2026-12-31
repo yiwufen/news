@@ -1,0 +1,21 @@
+{
+  "code": "1",
+  "data": {
+    "fastNewsList": [
+      {
+        "code": "202612290001",
+        "title": "宁德时代宣布新一代神行电池量产",
+        "summary": "宁德时代今日在发布会上宣布新一代神行超充电池正式进入量产阶段。",
+        "showTime": "2026-12-29 14:30:00",
+        "url_w": "https://finance.eastmoney.com/a/202612290001.html"
+      },
+      {
+        "code": "202612290002",
+        "title": "某快讯含不安全外链",
+        "summary": "测试非白名单链接被自动过滤。",
+        "showTime": "2026-12-29 14:35:00",
+        "url_w": "https://evil.example.com/phish"
+      }
+    ]
+  }
+}

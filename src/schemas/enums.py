@@ -8,7 +8,10 @@ functions that map raw LLM output to canonical types before persistence.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from enum import Enum
+from typing import Any, Literal
 
 
 # ---------------------------------------------------------------------------
@@ -552,3 +555,379 @@ def normalize_relation_type(raw: str) -> tuple[str | None, str | None]:
     if mapped is None:
         return (None, None)
     return mapped
+
+
+# ---------------------------------------------------------------------------
+# EntityRole — controlled closed set for KnowledgeUnit.entities[].role
+# ---------------------------------------------------------------------------
+
+
+class EntityRole(Enum):
+    """Controlled closed set for entity participation roles within a KnowledgeUnit.
+
+    Distinguishes core event participants (5 values), incidental mentions
+    (``mentioned_only``), and historical/fallback ``unknown``.
+    """
+
+    ACTOR = "actor"
+    TARGET = "target"
+    COUNTERPARTY = "counterparty"
+    REGULATOR = "regulator"
+    INSIDER = "insider"
+    MENTIONED_ONLY = "mentioned_only"
+    UNKNOWN = "unknown"
+
+
+EntityRoleValue = Literal[
+    "actor",
+    "target",
+    "counterparty",
+    "regulator",
+    "insider",
+    "mentioned_only",
+    "unknown",
+]
+
+ENTITY_ROLES: tuple[str, ...] = tuple(role.value for role in EntityRole)
+CORE_ENTITY_ROLES: tuple[str, ...] = (
+    EntityRole.ACTOR.value,
+    EntityRole.TARGET.value,
+    EntityRole.COUNTERPARTY.value,
+    EntityRole.REGULATOR.value,
+    EntityRole.INSIDER.value,
+)
+EXTRACTION_ENTITY_ROLES: tuple[str, ...] = (
+    EntityRole.ACTOR.value,
+    EntityRole.TARGET.value,
+    EntityRole.COUNTERPARTY.value,
+    EntityRole.REGULATOR.value,
+    EntityRole.INSIDER.value,
+    EntityRole.MENTIONED_ONLY.value,
+)
+
+# Priority order for selecting EventCluster.primary_entity_id (lower = higher priority).
+ENTITY_ROLE_PRIORITY: dict[str | None, int] = {
+    EntityRole.ACTOR.value: 0,
+    EntityRole.TARGET.value: 1,
+    EntityRole.COUNTERPARTY.value: 2,
+    EntityRole.REGULATOR.value: 3,
+    EntityRole.INSIDER.value: 4,
+    EntityRole.UNKNOWN.value: 5,
+    None: 5,
+    EntityRole.MENTIONED_ONLY.value: 6,
+}
+
+_CANONICAL_ROLE_VALUES: frozenset[str] = frozenset(ENTITY_ROLES)
+_ROLE_SEP_RE = re.compile(r"[\s\-]+")
+
+_ENTITY_ROLE_ALIASES: dict[str, EntityRole] = {
+    # --- actor ---
+    "actor": EntityRole.ACTOR,
+    "subject": EntityRole.ACTOR,
+    "primary": EntityRole.ACTOR,
+    "primary_subject": EntityRole.ACTOR,
+    "issuer": EntityRole.ACTOR,
+    "publisher": EntityRole.ACTOR,
+    "discloser": EntityRole.ACTOR,
+    "initiator": EntityRole.ACTOR,
+    "acquirer": EntityRole.ACTOR,
+    "investor": EntityRole.ACTOR,
+    "buyer": EntityRole.ACTOR,
+    "plaintiff": EntityRole.ACTOR,
+    "主体": EntityRole.ACTOR,
+    "当事方": EntityRole.ACTOR,
+    "核心主体": EntityRole.ACTOR,
+    "发起方": EntityRole.ACTOR,
+    "发行人": EntityRole.ACTOR,
+    "披露方": EntityRole.ACTOR,
+    "公告主体": EntityRole.ACTOR,
+    "发布方": EntityRole.ACTOR,
+    "收购方": EntityRole.ACTOR,
+    "投资方": EntityRole.ACTOR,
+    "买方": EntityRole.ACTOR,
+    "减持方": EntityRole.ACTOR,
+    "增持方": EntityRole.ACTOR,
+    "原告": EntityRole.ACTOR,
+    "施动者": EntityRole.ACTOR,
+    # --- target ---
+    "target": EntityRole.TARGET,
+    "object": EntityRole.TARGET,
+    "affected": EntityRole.TARGET,
+    "affected_entity": EntityRole.TARGET,
+    "recipient": EntityRole.TARGET,
+    "acquiree": EntityRole.TARGET,
+    "investee": EntityRole.TARGET,
+    "subject_of_rating": EntityRole.TARGET,
+    "defendant": EntityRole.TARGET,
+    "标的": EntityRole.TARGET,
+    "标的方": EntityRole.TARGET,
+    "受动方": EntityRole.TARGET,
+    "受影响方": EntityRole.TARGET,
+    "被收购方": EntityRole.TARGET,
+    "被投资方": EntityRole.TARGET,
+    "被处罚方": EntityRole.TARGET,
+    "被调查方": EntityRole.TARGET,
+    "被诉方": EntityRole.TARGET,
+    "被告": EntityRole.TARGET,
+    "评级对象": EntityRole.TARGET,
+    "受众": EntityRole.TARGET,
+    # --- counterparty ---
+    "counterparty": EntityRole.COUNTERPARTY,
+    "partner": EntityRole.COUNTERPARTY,
+    "collaborator": EntityRole.COUNTERPARTY,
+    "supplier": EntityRole.COUNTERPARTY,
+    "customer": EntityRole.COUNTERPARTY,
+    "competitor": EntityRole.COUNTERPARTY,
+    "seller": EntityRole.COUNTERPARTY,
+    "co_party": EntityRole.COUNTERPARTY,
+    "合作方": EntityRole.COUNTERPARTY,
+    "交易对手": EntityRole.COUNTERPARTY,
+    "对手方": EntityRole.COUNTERPARTY,
+    "签约方": EntityRole.COUNTERPARTY,
+    "合资方": EntityRole.COUNTERPARTY,
+    "供应商": EntityRole.COUNTERPARTY,
+    "客户": EntityRole.COUNTERPARTY,
+    "竞争对手": EntityRole.COUNTERPARTY,
+    "卖方": EntityRole.COUNTERPARTY,
+    # --- regulator ---
+    "regulator": EntityRole.REGULATOR,
+    "government": EntityRole.REGULATOR,
+    "authority": EntityRole.REGULATOR,
+    "exchange": EntityRole.REGULATOR,
+    "court": EntityRole.REGULATOR,
+    "agency": EntityRole.REGULATOR,
+    "policy_maker": EntityRole.REGULATOR,
+    "监管机构": EntityRole.REGULATOR,
+    "监管方": EntityRole.REGULATOR,
+    "执法机构": EntityRole.REGULATOR,
+    "交易所": EntityRole.REGULATOR,
+    "审批机构": EntityRole.REGULATOR,
+    "政策制定方": EntityRole.REGULATOR,
+    "政府机构": EntityRole.REGULATOR,
+    "司法机构": EntityRole.REGULATOR,
+    # --- insider ---
+    "insider": EntityRole.INSIDER,
+    "executive": EntityRole.INSIDER,
+    "director": EntityRole.INSIDER,
+    "chairman": EntityRole.INSIDER,
+    "ceo": EntityRole.INSIDER,
+    "founder": EntityRole.INSIDER,
+    "shareholder": EntityRole.INSIDER,
+    "controller": EntityRole.INSIDER,
+    "major_shareholder": EntityRole.INSIDER,
+    "subsidiary": EntityRole.INSIDER,
+    "affiliate": EntityRole.INSIDER,
+    "高管": EntityRole.INSIDER,
+    "董事长": EntityRole.INSIDER,
+    "实控人": EntityRole.INSIDER,
+    "实际控制人": EntityRole.INSIDER,
+    "控股股东": EntityRole.INSIDER,
+    "股东": EntityRole.INSIDER,
+    "大股东": EntityRole.INSIDER,
+    "创始人": EntityRole.INSIDER,
+    "董事": EntityRole.INSIDER,
+    "监事": EntityRole.INSIDER,
+    "核心人员": EntityRole.INSIDER,
+    "子公司": EntityRole.INSIDER,
+    "关联方": EntityRole.INSIDER,
+    # --- mentioned_only ---
+    "mentioned_only": EntityRole.MENTIONED_ONLY,
+    "mentioned": EntityRole.MENTIONED_ONLY,
+    "mention": EntityRole.MENTIONED_ONLY,
+    "reference": EntityRole.MENTIONED_ONLY,
+    "background": EntityRole.MENTIONED_ONLY,
+    "context": EntityRole.MENTIONED_ONLY,
+    "comparison": EntityRole.MENTIONED_ONLY,
+    "peer": EntityRole.MENTIONED_ONLY,
+    "secondary": EntityRole.MENTIONED_ONLY,
+    "仅提及": EntityRole.MENTIONED_ONLY,
+    "顺带提及": EntityRole.MENTIONED_ONLY,
+    "提及": EntityRole.MENTIONED_ONLY,
+    "背景提及": EntityRole.MENTIONED_ONLY,
+    "对比提及": EntityRole.MENTIONED_ONLY,
+    "参照": EntityRole.MENTIONED_ONLY,
+    "引用": EntityRole.MENTIONED_ONLY,
+    "非核心": EntityRole.MENTIONED_ONLY,
+    # --- unknown ---
+    "unknown": EntityRole.UNKNOWN,
+    "other": EntityRole.UNKNOWN,
+    "none": EntityRole.UNKNOWN,
+    "n/a": EntityRole.UNKNOWN,
+    "未知": EntityRole.UNKNOWN,
+    "其他": EntityRole.UNKNOWN,
+    "无": EntityRole.UNKNOWN,
+}
+
+# Ordered substring fallback patterns — specific passive/non-core markers MUST
+# come before generic active markers (e.g. "被收购" -> target before "收购" -> actor).
+_ROLE_KEYWORD_PATTERNS: tuple[tuple[str, EntityRole], ...] = (
+    ("仅提及", EntityRole.MENTIONED_ONLY),
+    ("顺带", EntityRole.MENTIONED_ONLY),
+    ("对比", EntityRole.MENTIONED_ONLY),
+    ("被收购", EntityRole.TARGET),
+    ("被投资", EntityRole.TARGET),
+    ("被处罚", EntityRole.TARGET),
+    ("被诉", EntityRole.TARGET),
+    ("受影响", EntityRole.TARGET),
+    ("标的", EntityRole.TARGET),
+    ("监管", EntityRole.REGULATOR),
+    ("问询", EntityRole.REGULATOR),
+    ("处罚方", EntityRole.REGULATOR),
+    ("证监会", EntityRole.REGULATOR),
+    ("交易所", EntityRole.REGULATOR),
+    ("股东", EntityRole.INSIDER),
+    ("高管", EntityRole.INSIDER),
+    ("实控", EntityRole.INSIDER),
+    ("董事长", EntityRole.INSIDER),
+    ("子公司", EntityRole.INSIDER),
+    ("关联方", EntityRole.INSIDER),
+    ("合作", EntityRole.COUNTERPARTY),
+    ("对手", EntityRole.COUNTERPARTY),
+    ("供应", EntityRole.COUNTERPARTY),
+    ("客户", EntityRole.COUNTERPARTY),
+    ("主体", EntityRole.ACTOR),
+    ("发起", EntityRole.ACTOR),
+    ("发行", EntityRole.ACTOR),
+    ("公告", EntityRole.ACTOR),
+    ("披露", EntityRole.ACTOR),
+    ("投资方", EntityRole.ACTOR),
+    ("收购方", EntityRole.ACTOR),
+)
+
+_REGULATOR_UNIT_TYPES: frozenset[str] = frozenset({
+    UnitType.REGULATORY_ACTION.value,
+    UnitType.SANCTION.value,
+    UnitType.POLICY_ANNOUNCEMENT.value,
+})
+_TARGET_COMPANY_UNIT_TYPES: frozenset[str] = frozenset({
+    UnitType.STOCK_PRICE_CHANGE.value,
+    UnitType.RATING_CHANGE.value,
+    UnitType.RISK_WARNING.value,
+    UnitType.DEBT_DEFAULT.value,
+})
+_SYMMETRIC_RELATION_TYPES: frozenset[str] = frozenset({"合作", "签署", "竞争"})
+
+
+def normalize_entity_role(raw_role: str | EntityRole | None) -> EntityRole:
+    """Deterministically map a raw role string to the 7-value ``EntityRole`` closed set."""
+    if isinstance(raw_role, EntityRole):
+        return raw_role
+    if not raw_role or not isinstance(raw_role, str):
+        return EntityRole.UNKNOWN
+
+    stripped = raw_role.strip()
+    if not stripped:
+        return EntityRole.UNKNOWN
+
+    lowered = stripped.lower()
+    canonical_key = _ROLE_SEP_RE.sub("_", lowered)
+
+    # Tier 1: exact canonical match
+    if canonical_key in _CANONICAL_ROLE_VALUES:
+        return EntityRole(canonical_key)
+
+    # Tier 2: exact synonym dictionary match
+    alias_hit = _ENTITY_ROLE_ALIASES.get(canonical_key) or _ENTITY_ROLE_ALIASES.get(lowered)
+    if alias_hit is not None:
+        return alias_hit
+
+    # Tier 3: ordered substring keyword fallback
+    for keyword, role in _ROLE_KEYWORD_PATTERNS:
+        if keyword in stripped:
+            return role
+
+    # Tier 4: unknown fallback
+    return EntityRole.UNKNOWN
+
+
+def resolve_extracted_entity_role(
+    raw_role: str | EntityRole | None,
+    *,
+    mention: str,
+    entity_type: str | None = None,
+    identifiers: dict[str, str] | None = None,
+    unit_type: str | None = None,
+    source_type: str | None = None,
+    doc_tickers: Sequence[str] = (),
+    all_entities: Sequence[dict[str, Any]] = (),
+    relation_hints: Sequence[dict[str, Any]] = (),
+) -> EntityRole:
+    """Normalize and deterministically backfill an entity role during extraction.
+
+    Applies ``normalize_entity_role`` first. If the result is ``UNKNOWN`` (e.g.
+    the LLM omitted ``role`` or emitted an unrecognized string), applies objective
+    KU/document context rules without invoking external models.
+    """
+    normalized = normalize_entity_role(raw_role)
+    if normalized != EntityRole.UNKNOWN:
+        return normalized
+
+    # Rule 1: Exchange announcement issuer matching document tickers/secids -> actor
+    if source_type == "announcement" and doc_tickers:
+        from src.entity_master import parse_security_code
+
+        doc_ticker_upper = {t.strip().upper() for t in doc_tickers if t and t.strip()}
+        doc_secids = {
+            secid
+            for t in doc_ticker_upper
+            if (secid := parse_security_code(t)) is not None
+        }
+        doc_codes = {t.split(".", 1)[0] for t in doc_ticker_upper}
+        id_vals = {
+            str(v).strip().upper()
+            for v in (identifiers or {}).values()
+            if isinstance(v, str) and v.strip()
+        }
+        id_secids = {
+            secid
+            for v in id_vals
+            if (secid := parse_security_code(v)) is not None
+        }
+        id_codes = {
+            part
+            for v in id_vals
+            for part in (v.split(".", 1)[0], v.split(".", 1)[-1])
+            if part and len(part) >= 4
+        }
+        if (id_vals & doc_ticker_upper) or (id_secids & doc_secids) or (id_codes & doc_codes):
+            return EntityRole.ACTOR
+        if entity_type in ("Company", None) and len(all_entities) == 1:
+            return EntityRole.ACTOR
+
+    # Rule 2: Organization in regulatory/sanction/policy events -> regulator
+    if entity_type == "Organization" and unit_type in _REGULATOR_UNIT_TYPES:
+        return EntityRole.REGULATOR
+
+    # Rule 3: Person co-occurring with a Company -> insider
+    has_company = any(
+        isinstance(e, dict) and e.get("entity_type") == "Company"
+        for e in all_entities
+    )
+    if entity_type == "Person" and has_company:
+        return EntityRole.INSIDER
+
+    # Rule 4: Relation hints endpoints
+    clean_mention = mention.strip()
+    if clean_mention and relation_hints:
+        for hint in relation_hints:
+            if not isinstance(hint, dict):
+                continue
+            subj = str(hint.get("subject_mention") or "").strip()
+            obj = str(hint.get("object_mention") or "").strip()
+            rel_type = str(hint.get("relation_type") or "").strip()
+            if subj == clean_mention:
+                return EntityRole.ACTOR
+            if obj == clean_mention:
+                if rel_type in _SYMMETRIC_RELATION_TYPES:
+                    return EntityRole.COUNTERPARTY
+                return EntityRole.TARGET
+
+    # Rule 5: Market reaction / risk warning / debt default on a Company -> target
+    if entity_type == "Company" and unit_type in _TARGET_COMPANY_UNIT_TYPES:
+        return EntityRole.TARGET
+
+    # Rule 6: Sole named entity of core type -> actor
+    if len(all_entities) == 1 and entity_type in ("Company", "Organization", "Person"):
+        return EntityRole.ACTOR
+
+    return EntityRole.UNKNOWN

@@ -238,10 +238,21 @@ def build_event_cluster_snapshot(
     }
 
     entity_ids = sorted(all_entity_ids)
-    representative_entity_ids = [
-        entity.entity_id for entity in representative.entities if entity.entity_id
+    from src.schemas.enums import ENTITY_ROLE_PRIORITY
+
+    representative_entities_with_id = [
+        (idx, entity)
+        for idx, entity in enumerate(representative.entities)
+        if entity.entity_id
     ]
-    primary_entity_id = representative_entity_ids[0] if representative_entity_ids else (entity_ids[0] if entity_ids else None)
+    representative_entities_with_id.sort(
+        key=lambda pair: (ENTITY_ROLE_PRIORITY.get(pair[1].role, 5), pair[0])
+    )
+    primary_entity_id = (
+        representative_entities_with_id[0][1].entity_id
+        if representative_entities_with_id
+        else (entity_ids[0] if entity_ids else None)
+    )
 
     summary_variants = _build_variants(
         summary_groups,

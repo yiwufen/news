@@ -143,7 +143,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
         _DEFAULT_THREAD_LIMIT,
         create_server,
     )
-    from src.paths import derive_metrics_db_path
+    from src.paths import derive_feedback_db_path, derive_metrics_db_path
     from src.sync_api import create_sync_app
 
     # Mark this process as the serve process so retrieval paths use shared
@@ -172,6 +172,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
     sync_app = create_sync_app(
         db_path=args.db,
+        feedback_db_path=derive_feedback_db_path(args.db),
         bulkhead=bulkhead,
         epoch_reader=epoch_reader,
         call_logger=call_logger,
@@ -272,6 +273,8 @@ def cmd_start(args: argparse.Namespace) -> None:
             "--interval", str(args.fetch_interval),
             "--db", args.db,
         ]
+        if getattr(args, "sources", None):
+            fetch_args.extend(["--sources", args.sources])
         _spawn_service("fetch", fetch_args)
 
     if start_offline:
@@ -346,10 +349,21 @@ def _setup_child_logging(log_path: str) -> None:
 def cmd_run_fetch(args: argparse.Namespace) -> None:
     """Internal: continuous fetch loop (launched as subprocess by ``start``)."""
     _setup_child_logging("data/logs/fetch.log")
-    from collectors.eastmoney_crawler import EastMoneyCrawler
+    from collectors.database import Database
+    from collectors.runner import MultiSourceCollectorRunner, build_default_collectors
 
-    crawler = EastMoneyCrawler(db_path=args.db)
-    crawler.run(page_size=args.limit, continuous=True, interval=args.interval)
+    db = Database(args.db)
+    collectors = build_default_collectors(
+        sources=getattr(args, "sources", None),
+        db_path=args.db,
+    )
+    runner = MultiSourceCollectorRunner.from_collectors(
+        db=db,
+        collectors=collectors,
+        interval=args.interval,
+        limit=args.limit,
+    )
+    runner.run_forever()
 
 
 def _progress_bar(done: int, total: int, width: int = 30) -> None:
@@ -507,6 +521,8 @@ def main() -> None:
                               help="Items per fetch (default: 100)")
     start_parser.add_argument("--fetch-interval", type=int, default=900,
                               help="Fetch interval in seconds (default: 900)")
+    start_parser.add_argument("--sources", type=str, default=None,
+                              help="Comma-separated collector sources (default: eastmoney,cninfo,hkexnews)")
     start_parser.add_argument("--process-batch-size", type=int, default=10,
                               help="Offline batch size (default: 10)")
     start_parser.add_argument("--process-interval", type=int, default=300,
@@ -558,6 +574,7 @@ def main() -> None:
     run_fetch_parser.add_argument("--limit", type=int, default=100)
     run_fetch_parser.add_argument("--interval", type=int, default=900)
     run_fetch_parser.add_argument("--db", type=str, default=DEFAULT_DB_PATH)
+    run_fetch_parser.add_argument("--sources", type=str, default=None)
     run_fetch_parser.set_defaults(func=cmd_run_fetch)
 
     # --- hidden: _run_offline ---

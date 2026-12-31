@@ -109,7 +109,42 @@ def filter_relevant_entities(
                     (len(identifier), identifier),
                 )
 
-    # Score entities: longest match × hit count, with bonus for canonical name
+    # Prioritize explicit document.tickers via secid / identifier match
+    ticker_matched_ids: set[str] = set()
+    if document.tickers:
+        from src.entity_master import parse_security_code
+
+        target_secids: set[str] = set()
+        target_tickers_lower: set[str] = set()
+        for raw_ticker in document.tickers:
+            clean_t = raw_ticker.strip()
+            if not clean_t:
+                continue
+            target_tickers_lower.add(clean_t.lower())
+            parsed_secid = parse_security_code(clean_t)
+            if parsed_secid:
+                target_secids.add(parsed_secid)
+
+        for entity in all_entities.values():
+            matched = False
+            if entity.secid and entity.secid in target_secids:
+                matched = True
+            else:
+                for id_val in entity.identifiers.values():
+                    if not id_val:
+                        continue
+                    if id_val.strip().lower() in target_tickers_lower:
+                        matched = True
+                        break
+                    id_secid = parse_security_code(id_val)
+                    if id_secid and id_secid in target_secids:
+                        matched = True
+                        break
+            if matched:
+                ticker_matched_ids.add(entity.entity_id)
+                entity_hits.setdefault(entity.entity_id, []).append((10, entity.secid or "ticker"))
+
+    # Score entities: ticker direct match gets highest weight, then longest match × hit count
     scored: list[tuple[float, "Entity"]] = []
     for entity_id, hits in entity_hits.items():
         entity = all_entities[entity_id]
@@ -119,7 +154,8 @@ def filter_relevant_entities(
         canonical_bonus = 2.0 if any(
             h[1] == entity.canonical_name.lower() for h in hits
         ) else 0.0
-        score = max_len * hit_count + canonical_bonus
+        ticker_bonus = 1000.0 if entity_id in ticker_matched_ids else 0.0
+        score = ticker_bonus + max_len * hit_count + canonical_bonus
         scored.append((score, entity))
 
     scored.sort(key=lambda x: (-x[0], x[1].canonical_name))

@@ -17,12 +17,22 @@ class Database:
     ARTICLE_FIELDS = (
         "doc_id", "title", "content", "publish_time",
         "source_name", "source_type", "credibility_tier",
-        "category", "raw_tags"
+        "category", "raw_tags",
+        "url", "market", "tickers", "language", "raw_metadata",
+    )
+
+    _EXTENDED_ARTICLE_COLUMNS: tuple[tuple[str, str], ...] = (
+        ("url", "TEXT"),
+        ("market", "TEXT"),
+        ("tickers", "TEXT DEFAULT '[]'"),
+        ("language", "TEXT DEFAULT 'zh'"),
+        ("raw_metadata", "TEXT DEFAULT '{}'"),
     )
 
     def __init__(self, db_path: str = "data/news.db"):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._article_extended_ready: bool = False
         self._init_db()
 
     def _get_connection(self):
@@ -34,29 +44,50 @@ class Database:
         return conn
 
     def _init_db(self):
-        """初始化数据库表结构"""
+        """初始化数据库表结构（对已有老库只读检测，不主动执行 ALTER TABLE）"""
         with self._get_connection() as conn:
             cursor = conn.cursor()
 
-            # 新闻文章表
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS news_articles (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    doc_id TEXT UNIQUE NOT NULL,
-                    title TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    publish_time TEXT NOT NULL,
-                    source_name TEXT NOT NULL,
-                    source_type TEXT,
-                    credibility_tier INTEGER DEFAULT 2,
-                    category TEXT NOT NULL,
-                    raw_tags TEXT,
-                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_news_publish_time ON news_articles(publish_time)")
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_news_category ON news_articles(category)")
-            cursor.execute("CREATE INDEX IF NOT EXISTS idx_news_source ON news_articles(source_name)")
+            table_exists = (
+                cursor.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'news_articles'"
+                ).fetchone()
+                is not None
+            )
+
+            if not table_exists:
+                # 新建新闻文章表直接包含全量 14 列
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS news_articles (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        doc_id TEXT UNIQUE NOT NULL,
+                        title TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        publish_time TEXT NOT NULL,
+                        source_name TEXT NOT NULL,
+                        source_type TEXT,
+                        credibility_tier INTEGER DEFAULT 2,
+                        category TEXT NOT NULL,
+                        raw_tags TEXT,
+                        url TEXT,
+                        market TEXT,
+                        tickers TEXT DEFAULT '[]',
+                        language TEXT DEFAULT 'zh',
+                        raw_metadata TEXT DEFAULT '{}',
+                        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_news_publish_time ON news_articles(publish_time)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_news_category ON news_articles(category)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_news_source ON news_articles(source_name)")
+                self._article_extended_ready = True
+            else:
+                existing_cols = {
+                    row["name"]
+                    for row in cursor.execute("PRAGMA table_info(news_articles)").fetchall()
+                }
+                required_ext = {name for name, _ in self._EXTENDED_ARTICLE_COLUMNS}
+                self._article_extended_ready = required_ext <= existing_cols
 
             # 情报微粒表
             cursor.execute("""
@@ -76,8 +107,34 @@ class Database:
 
             conn.commit()
 
+    def ensure_article_schema(self, conn: sqlite3.Connection | None = None) -> None:
+        """Idempotently add extended columns to an existing ``news_articles`` table."""
+        if self._article_extended_ready:
+            return
+        own_conn = conn is None
+        connection = conn or self._get_connection()
+        try:
+            existing_cols = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(news_articles)").fetchall()
+            }
+            for col_name, col_def in self._EXTENDED_ARTICLE_COLUMNS:
+                if col_name not in existing_cols:
+                    connection.execute(
+                        f"ALTER TABLE news_articles ADD COLUMN {col_name} {col_def}"
+                    )
+            if own_conn:
+                connection.commit()
+            self._article_extended_ready = True
+        finally:
+            if own_conn:
+                connection.close()
+
     def _prepare_article_data(self, article: dict) -> tuple:
         """准备文章数据元组"""
+        raw_tags = article.get("raw_tags", [])
+        tickers = article.get("tickers", [])
+        raw_metadata = article.get("raw_metadata", {})
         return (
             article["doc_id"],
             article["title"],
@@ -87,12 +144,18 @@ class Database:
             article.get("source_type"),
             article.get("credibility_tier", 2),
             article["category"],
-            json.dumps(article.get("raw_tags", []), ensure_ascii=False)
+            json.dumps(raw_tags, ensure_ascii=False) if not isinstance(raw_tags, str) else raw_tags,
+            article.get("url"),
+            article.get("market"),
+            json.dumps(tickers, ensure_ascii=False) if not isinstance(tickers, str) else tickers,
+            article.get("language") or "zh",
+            json.dumps(raw_metadata, ensure_ascii=False) if not isinstance(raw_metadata, str) else raw_metadata,
         )
 
     def insert_article(self, article: dict) -> int:
         """插入单篇文章，返回行 ID"""
         with self._get_connection() as conn:
+            self.ensure_article_schema(conn)
             cursor = conn.cursor()
             cursor.execute(
                 f"INSERT INTO news_articles ({', '.join(self.ARTICLE_FIELDS)}) VALUES ({', '.join('?' * len(self.ARTICLE_FIELDS))})",
@@ -104,6 +167,7 @@ class Database:
     def insert_articles_batch(self, articles: list[dict]) -> int:
         """批量插入文章，返回成功数量"""
         with self._get_connection() as conn:
+            self.ensure_article_schema(conn)
             cursor = conn.cursor()
             data = [self._prepare_article_data(a) for a in articles]
             cursor.executemany(
@@ -272,7 +336,29 @@ class Database:
         }
 
     def _row_to_dict(self, row: sqlite3.Row) -> dict:
-        """将数据库行转换为字典"""
+        """将数据库行转换为字典（兼容无扩展列的旧库）"""
+        keys = set(row.keys())
+        raw_tickers = row["tickers"] if "tickers" in keys else None
+        raw_metadata = row["raw_metadata"] if "raw_metadata" in keys else None
+
+        tickers: list[str] = []
+        if isinstance(raw_tickers, str) and raw_tickers:
+            try:
+                parsed_t = json.loads(raw_tickers)
+                if isinstance(parsed_t, list):
+                    tickers = [str(x) for x in parsed_t if str(x).strip()]
+            except json.JSONDecodeError:
+                tickers = []
+
+        metadata: dict[str, Any] = {}
+        if isinstance(raw_metadata, str) and raw_metadata:
+            try:
+                parsed_m = json.loads(raw_metadata)
+                if isinstance(parsed_m, dict):
+                    metadata = parsed_m
+            except json.JSONDecodeError:
+                metadata = {}
+
         return {
             "id": row["id"],
             "doc_id": row["doc_id"],
@@ -284,5 +370,10 @@ class Database:
             "credibility_tier": row["credibility_tier"],
             "category": row["category"],
             "raw_tags": json.loads(row["raw_tags"]) if row["raw_tags"] else [],
-            "created_at": row["created_at"]
+            "url": row["url"] if "url" in keys else None,
+            "market": row["market"] if "market" in keys else None,
+            "tickers": tickers,
+            "language": (row["language"] if "language" in keys and row["language"] else "zh"),
+            "raw_metadata": metadata,
+            "created_at": row["created_at"],
         }

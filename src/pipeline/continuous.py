@@ -395,6 +395,72 @@ class ContinuousPipeline:
             logger.warning(f"Pipeline completed with {len(all_errors)} errors")
         return result
 
+    def _backfill_announcement_entity_identifiers(
+        self,
+        document: RawDocument,
+        unit: KnowledgeUnit,
+    ) -> None:
+        """Backfill missing ticker/secid on announcement issuer EntityRefs using EntityMasterIndex.
+
+        Strictly enforces ``is_subsidiary_or_branch_name`` guardrails so subsidiaries
+        or branches never inherit the listed parent's secid.
+        """
+        if document.source_type != "announcement" or not document.tickers:
+            return
+        if self._master_index is None or self._master_index.is_empty:
+            return
+
+        from src.entity_master import (
+            clean_stock_short_name,
+            extract_stock_core_name,
+            format_ticker_from_secid,
+            is_subsidiary_or_branch_name,
+        )
+
+        issuers = []
+        for raw_ticker in document.tickers:
+            inst = self._master_index.lookup_by_code(raw_ticker)
+            if inst is not None:
+                issuers.append(inst)
+        if not issuers:
+            return
+
+        for entity_ref in unit.entities:
+            if entity_ref.entity_type not in ("Company", None):
+                continue
+            mention_clean = clean_stock_short_name(entity_ref.mention)
+            mention_core = extract_stock_core_name(entity_ref.mention)
+            if not mention_clean:
+                continue
+
+            for inst in issuers:
+                inst_short = clean_stock_short_name(inst.name)
+                inst_core = extract_stock_core_name(inst.name)
+                if not inst_core:
+                    continue
+
+                if is_subsidiary_or_branch_name(
+                    entity_ref.mention,
+                    inst_core,
+                    entity_type=entity_ref.entity_type,
+                    master_short_name=inst_short,
+                ):
+                    continue
+
+                is_match = (
+                    mention_clean.lower() == inst_short.lower()
+                    or (mention_core and mention_core.lower() == inst_core.lower())
+                )
+                if not is_match:
+                    continue
+
+                ticker = format_ticker_from_secid(inst.secid)
+                if ticker and "ticker" not in entity_ref.identifiers:
+                    entity_ref.identifiers["ticker"] = ticker
+                if "secid" not in entity_ref.identifiers:
+                    entity_ref.identifiers["secid"] = inst.secid
+                break
+
     def _process_single_document(
         self,
         document: RawDocument,
@@ -434,8 +500,9 @@ class ContinuousPipeline:
             result.failed_stage = "complete"
             return result
 
-        # Post-extraction: normalize unit_type, filter invalid entity mentions
-        from src.schemas.enums import normalize_unit_type
+        # Post-extraction: normalize unit_type, entity roles, announcement ticker backfill,
+        # and filter invalid entity mentions.
+        from src.schemas.enums import normalize_entity_role, normalize_unit_type
 
         valid_units: list[KnowledgeUnit] = []
         for unit in units:
@@ -445,10 +512,13 @@ class ContinuousPipeline:
             valid_entities = []
             for entity_ref in unit.entities:
                 if is_valid_entity_mention(entity_ref.mention):
+                    if entity_ref.role is not None:
+                        entity_ref.role = normalize_entity_role(entity_ref.role).value  # type: ignore[assignment]
                     valid_entities.append(entity_ref)
                 elif entity_ref.mention.strip() not in unit.tags:
                     unit.tags.append(entity_ref.mention.strip())
             unit.entities = valid_entities
+            self._backfill_announcement_entity_identifiers(document, unit)
             valid_units.append(unit)
         units = valid_units
         result.units = units

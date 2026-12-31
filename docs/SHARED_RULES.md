@@ -139,6 +139,11 @@
 其中：
 
 - `EntityRef` 至少包含：`entity_id | None`、`mention`、`entity_type | None`、`role | None`
+  - `role` 采用 7 值受控闭集（`EntityRole`，定义于 `src/schemas/enums.py` 并锁定于 `contracts/v1/kg-contract.json`）：
+    - 核心当事方（5 值）：`actor`、`target`、`counterparty`、`regulator`、`insider`
+    - 非核心提及：`mentioned_only`（仅作对比/背景/引述顺带提及，选主时低于核心当事方）
+    - 历史/兜底：`unknown`（仅用于历史存量自由文本安全归一化；LLM 抽取闭集禁止输出 `unknown`）
+  - 向后兼容约束：历史存量数据中 `role=None` 保持 `None`，非空自由文本反序列化时自动安全归一化，不抛校验异常。
 - `SourceRef` 至少包含：`doc_id`、`source_name`、`url | None`
 - `EvidenceSpan` 至少包含：`text`、`start_offset | None`、`end_offset | None`
 - `TimeRef` 至少包含：`event_time | None`、`published_at`、`extracted_at`
