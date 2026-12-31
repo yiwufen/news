@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 import json
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import get_args, get_type_hints
 
 from src.graph.knowledge_retrieval import MAX_HOPS
 from src.knowledge_extractor import EXTRACTION_TOOL_SCHEMA
+from src.marketdata.models import Quote
+from src.marketdata.symbols import (
+    US_MARKETS,
+    US_SECID_PATTERN,
+    canonical_us_secid,
+    us_display_symbol,
+)
+from src.marketdata.us_instruments import DEFAULT_US_INSTRUMENTS
 from src.mcp_server import create_server
 from src.paths import PROJECT_ROOT
 from src.schemas.enums import (
@@ -126,7 +137,7 @@ def test_edge_enums_match_code_constants() -> None:
 
 def test_entity_roles_match_code_constants_and_extraction_schema() -> None:
     contract = _load_contract()
-    assert contract["schema_version"] == "1.3.0"
+    assert contract["schema_version"] == "1.4.0"  # news#37：新增 marketdata 节点
     assert tuple(contract["entity_roles"]) == ENTITY_ROLES
     assert tuple(contract["entity_roles"]) == tuple(r.value for r in EntityRole)
     assert len(contract["entity_roles"]) == 7
@@ -174,6 +185,44 @@ def test_sync_api_contract_matches_constants() -> None:
         "feedback_context_max_bytes": FEEDBACK_CONTEXT_MAX_BYTES,
         "feedback_external_id_max_len": FEEDBACK_EXTERNAL_ID_MAX_LEN,
     }
+
+
+def test_marketdata_contract_matches_code() -> None:
+    """news#37：marketdata 节点锁定美股市场白名单、secid 形态、资产类型与 currency 语义。"""
+    contract = _load_contract()
+    md = contract["marketdata"]
+    assert md["us_markets"] == sorted(US_MARKETS)
+    assert md["us_secid_pattern"] == US_SECID_PATTERN
+    assert re.compile(md["us_secid_pattern"]).match("106.BRK_B")
+    assert not re.compile(md["us_secid_pattern"]).match("106.BRK.B")  # 展示形态不是规范 secid
+    assert not re.compile(md["us_secid_pattern"]).match("116.00700")
+    # 资产类型与种子一致：只有 stock / etf
+    assert sorted(md["us_asset_types"]) == sorted({i.asset_type for i in DEFAULT_US_INSTRUMENTS})
+    assert set(md["us_asset_types"]) == {"stock", "etf"}
+    # 种子全部满足白名单与 secid 形态，展示 symbol 可还原
+    for inst in DEFAULT_US_INSTRUMENTS:
+        assert inst.market in US_MARKETS and canonical_us_secid(inst.secid) == inst.secid
+        assert us_display_symbol(inst.secid) == inst.symbol
+    currency = md["quote_fields"]["currency"]
+    assert currency["enum"] == ["CNY", "HKD", "USD"] and currency["required"] is False
+    assert currency["required_for_us"] is True and currency["us_value"] == "USD"
+    quote_fields = get_type_hints(Quote)["currency"]  # Literal["CNY","HKD","USD"] | None
+    literal_part = get_args(quote_fields)[0]
+    assert get_args(literal_part) == ("CNY", "HKD", "USD") and type(None) in get_args(quote_fields)
+    assert md["us_history_adjust"] == "qfq" and md["us_history_trade_timezone"] == "America/New_York"
+
+
+def test_marketdata_quote_runtime_currency_presence() -> None:
+    """运行时出参：US 行必带 currency=USD，A/H 行不输出 currency 键。"""
+    us_q = Quote(secid="105.NVDA", symbol="NVDA", name="n", price=1.0, change=0.0, change_pct=0.0,
+                 open=1.0, high=1.0, low=1.0, pre_close=1.0, volume=1.0, amount=1.0,
+                 market_time=datetime(2026, 12, 30, 21, 0, tzinfo=timezone.utc), source="t",
+                 currency="USD").to_dict()
+    ah_q = Quote(secid="1.600519", symbol="600519", name="n", price=1.0, change=0.0, change_pct=0.0,
+                 open=1.0, high=1.0, low=1.0, pre_close=1.0, volume=1.0, amount=1.0,
+                 market_time=datetime(2026, 9, 21, 3, 0, tzinfo=timezone(timedelta(hours=8))), source="t").to_dict()
+    assert us_q["currency"] == "USD" and "currency" not in ah_q
+    assert list(us_q)[:-1] == list(ah_q)  # 其余键完全相同，currency 追加在末尾
 
 
 def test_sync_openapi_snapshot_matches_live_schema() -> None:

@@ -15,12 +15,29 @@ class ProviderError(Exception):
     """单个数据源本次请求失败（网络/超时/schema 校验不通过）。
 
     上层 failover 链捕获后切换下一源；不带堆栈噪音，只带可读原因。
+
+    兼容扩展属性（美股 failover 使用，旧 A/H 调用方无需关心）：
+    ``retryable`` 临时性失败（timeout/连接/TLS/5xx）允许同源快速重试；
+    ``retry_after`` 上游 429 给出的冷却秒数；``counts_toward_breaker``
+    是否按一次源调用失败计入熔断（429 与本地限流不计，由 endpoint
+    冷却单独处理）。
     """
 
-    def __init__(self, provider: str, reason: str) -> None:
+    def __init__(
+        self,
+        provider: str,
+        reason: str,
+        *,
+        retryable: bool = True,
+        retry_after: float | None = None,
+        counts_toward_breaker: bool = True,
+    ) -> None:
         super().__init__(f"[{provider}] {reason}")
         self.provider = provider
         self.reason = reason
+        self.retryable = retryable
+        self.retry_after = retry_after
+        self.counts_toward_breaker = counts_toward_breaker
 
 
 class QuoteProvider(ABC):

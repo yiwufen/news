@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "schema_version": "1.3.0",
+  "schema_version": "1.4.0",
   "description": "Shared canonical contract between news (upstream KG & marketdata MCP) and downstream consumers (e.g. fin-trace).",
   "event_types": [
     "financial_performance",
@@ -110,6 +110,38 @@
   "error_payload": {
     "transport_is_error": false,
     "field": "error"
+  },
+  "marketdata": {
+    "us_markets": [
+      105,
+      106,
+      107
+    ],
+    "us_secid_pattern": "^(105|106|107)[.][A-Z][A-Z0-9]{0,9}(?:_[A-Z])?$",
+    "us_asset_types": [
+      "stock",
+      "etf"
+    ],
+    "quote_fields": {
+      "currency": {
+        "type": "string",
+        "enum": [
+          "CNY",
+          "HKD",
+          "USD"
+        ],
+        "required": false,
+        "required_for_us": true,
+        "us_value": "USD"
+      }
+    },
+    "us_units": {
+      "price": "USD",
+      "volume": "shares",
+      "amount": "USD"
+    },
+    "us_history_adjust": "qfq",
+    "us_history_trade_timezone": "America/New_York"
   },
   "sync_api": {
     "base_path": "/api/sync/v1",

@@ -1,24 +1,59 @@
-"""股票主数据（universe）：全量列表落库与本地符号解析。
+"""股票主数据（universe）：全量列表落库、本地符号解析与共享在线解析器。
 
 设计要点（见 docs/design-issues/marketdata-mcp-design.md）：
 - 主数据同步是懒加载：超过 24h 由服务层触发重拉，无后台定时任务；
 - 名称/代码/拼音解析一律走本地 instruments 表，不打上游；
 - suggest 在线搜索仅作冷门标的兜底，命中后回写落库。
+
+美股扩展（news#37 §2.2）：输入只分类一次，search / quote / history 三工具
+共用 :class:`InstrumentResolver`。解析顺序（本地和在线决策）：
+
+| 输入 | 决策 |
+| --- | --- |
+| 美股显式 secid（``105.NVDA``/``106.BRK.B``） | 规范化索引精确查找；缺时 suggest 用东财代码，结果按完整 secid 精确筛，无精确则空。错误市场（``106.TLT``）不退回。 |
+| ``CODE.US`` | 仅 ``find_by_symbol`` 的 105/106/107 精确行；缺时 suggest 查规范东财代码，仍按 US 市场及展示 symbol 全等筛。 |
+| ``USCODE`` | 完整 ticker 本地精确优先；六个离线快捷拼写直接用种子；其他先在线精确查完整代码，无精确项才查剥去 ``US`` 的本地/在线精确 US 候选；探测报错保留旧非 US 拼音候选，否则未找到并引导 ``.US``；不猜剥前缀。``USO`` 精确命中压过 ``O``。 |
+| 裸 US 风格代码 | ``find_by_symbol`` 精确候选在前；纯字母再合并旧拼音路径的非 US 候选（按 secid 去重、保持旧相对次序）。``JD`` 与 A 股拼音同时存在即歧义；``100.HSI/100.HSTECH`` 为精确代码。带股类后缀只精确，不走拼音。 |
+| 裸纯字母仅有本地拼音候选 | 用在线结果补查是否存在精确同名 US ticker，假阳性模糊结果不合并；查到即缓存并返回歧义；在线故障保留本地 A/H 拼音能力（搜索带 note、其他入口记日志）。仅对“成功响应、无精确 US 候选”的裸拼音探测加 600 秒进程内负缓存。 |
+| 裸字母/带股类的本地空查询 | 在线精确 US 优先；无精确 US 时裸无点字母保留历史非 US suggest 规则，带股类只接受精确 US；搜索可展示同前缀候选，quote/history 不把模糊 US 候选当唯一匹配。 |
+| A/H 数字、后缀、显式 secid、中文名 | 原本地路径优先；在线路由禁止数字 / 非 US 显式标识拾取美股。名称先按非 US 域 exact→包含，无命中再查 US 域，并允许在线精确美股名。 |
+
+A/H 精确输入的本地命中完全离线；Quote 单调用内复用归一后的同一 suggest
+请求、冷 miss 并发 4、共享 5 秒 suggest 预算，超预算取消未完请求。
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from typing import TYPE_CHECKING
 
 from src.marketdata.models import Instrument
+from src.marketdata.providers.base import ProviderError
 from src.marketdata.providers.sina import NODE_CN_STOCKS
+from src.marketdata.symbols import (
+    display_to_request_code,
+    has_share_class_suffix,
+    is_us_market,
+    is_us_secid,
+    normalize_us_symbol,
+    parse_us_secid_input,
+    strip_us_suffix,
+    us_compact_candidate,
+    us_request_code,
+)
 from src.marketdata.store import UNIVERSE_SYNC_KEY
+from src.marketdata.us_instruments import US_COMPACT_SHORTCUTS
 
 if TYPE_CHECKING:
-    from src.marketdata.providers.base import ListProvider
+    from src.marketdata.providers.base import ListProvider, SearchProvider
     from src.marketdata.store import MarketStore
 
 logger = logging.getLogger(__name__)
@@ -36,6 +71,26 @@ UNIVERSE_TTL = timedelta(hours=24)
 
 _SUFFIX_MARKET = {".SH": 1, ".SZ": 0, ".HK": 116}
 _PREFIX_MARKET = {"SH": 1, "SZ": 0, "HK": 116}
+
+# 旧域 secid 形式（"116.00700"）：东财 suggest 不识别这种形式（实测返回 null），
+# 需取代码部分查询后再按 secid 精确过滤。US 走共用规范化，不走此正则。
+LEGACY_SECID_FORM = re.compile(r"^(?:0|1|100|116)\.([0-9A-Za-z]+)$")
+
+# suggest 调用共享预算 / 并发 / 负缓存
+SUGGEST_BUDGET_SECONDS = 5.0
+SUGGEST_MAX_CONCURRENCY = 4
+SUGGEST_NEGATIVE_TTL_SECONDS = 600.0
+SUGGEST_NEGATIVE_MAX_KEYS = 512
+
+NOTE_USE_DOT_US = (
+    "no exact US ticker found online; use 'CODE.US' or an explicit US secid "
+    "(e.g. 105.NVDA) to force a US lookup"
+)
+NOTE_US_UNVERIFIED = (
+    "online US verification unavailable; showing local matches only "
+    "(use 'CODE.US' to force a US lookup)"
+)
+NOTE_FUZZY_ONLINE = "no exact ticker match; online candidates shown for disambiguation"
 
 
 def universe_is_stale(store: MarketStore) -> bool:
@@ -60,7 +115,8 @@ async def sync_universe(
     港股不落全量：2026-09-21 实测东财 clist 翻页触发域名级封禁（连坐
     行情接口），且无其他已验证的港股全量源；港股解析走 suggest 在线
     兜底 + 回写累积（热门标的自然沉淀，且不随 A股域全量替换清除——
-    见 store.replace_instruments）。
+    见 store.replace_instruments）。美股种子由 MarketDataService 独立注入，
+    不在此处同步，清理范围保持 market IN (0,1) 不变。
     """
     items: dict[str, Instrument] = {}
     for inst in await provider.fetch_instruments(NODE_CN_STOCKS):
@@ -76,7 +132,11 @@ async def sync_universe(
 
 
 def _suffixed_to_secid(query: str) -> str | None:
-    """``600519.SH`` / ``SH600519`` / ``00700.HK`` 等带市场标识的形式。"""
+    """``600519.SH`` / ``SH600519`` / ``00700.HK`` 等原一对一 A/H 形式。
+
+    只负责原 A/H 输入（代码全数字）；多市场 US 解析（``NVDA.US`` 等）留给
+    共用 resolver 的 ``strip_us_suffix``。
+    """
     upper = query.upper()
     for suffix, market in _SUFFIX_MARKET.items():
         if upper.endswith(suffix):
@@ -89,37 +149,598 @@ def _suffixed_to_secid(query: str) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# 输入分类（只做一次）
+# ---------------------------------------------------------------------------
+
+
+class QueryKind(str, Enum):
+    US_SECID = "us_secid"  # 105.NVDA / 106.BRK.B / 106.brk-b
+    US_SUFFIX = "us_suffix"  # NVDA.US / BRK.B.US
+    US_COMPACT = "us_compact"  # USNVDA / USBRK.B / USO
+    BARE_CODE = "bare_code"  # NVDA / BRK.B / GZMT / HSI
+    LEGACY_SECID = "legacy_secid"  # 116.00700 / 153.TCTZF
+    LEGACY_SUFFIX = "legacy_suffix"  # 600519.SH / sh600519 / hk00700
+    DIGITS = "digits"  # 600519 / 00700
+    NAME = "name"
+
+
+@dataclass(frozen=True)
+class ParsedQuery:
+    raw: str
+    kind: QueryKind
+    us_secid: str | None = None  # US_SECID 规范形态
+    symbol: str | None = None  # 归一化展示代码（US_SUFFIX / US_COMPACT 完整代码 / BARE_CODE）
+    stripped: str | None = None  # US_COMPACT 剥去 US 后的候选
+    legacy_secid: str | None = None  # LEGACY_SUFFIX 解析出的 secid
+
+
+def parse_query(query: str) -> ParsedQuery:
+    """把输入分类一次（见模块表格）。"""
+    q = query.strip()
+    if not q:
+        return ParsedQuery(q, QueryKind.NAME)
+
+    us_secid = parse_us_secid_input(q)
+    if us_secid is not None:
+        return ParsedQuery(q, QueryKind.US_SECID, us_secid=us_secid)
+
+    # 原 A/H 一对一后缀形式（代码全数字）；与显式数字前缀 secid 模式互不重叠
+    legacy_secid = _suffixed_to_secid(q)
+    if legacy_secid is not None:
+        return ParsedQuery(q, QueryKind.LEGACY_SUFFIX, legacy_secid=legacy_secid)
+
+    # 显式数字前缀 secid（含未知数字前缀：保持原本地精确查找语义，不成为 US 请求）
+    head, sep, tail = q.partition(".")
+    if sep and head.isdigit() and tail:
+        return ParsedQuery(q, QueryKind.LEGACY_SECID)
+
+    code = strip_us_suffix(q)
+    if code is not None:
+        return ParsedQuery(q, QueryKind.US_SUFFIX, symbol=code)
+
+    compact = us_compact_candidate(q)
+    if compact is not None:
+        return ParsedQuery(q, QueryKind.US_COMPACT, symbol=compact[0], stripped=compact[1])
+
+    bare = normalize_us_symbol(q)
+    if bare is not None:
+        return ParsedQuery(q, QueryKind.BARE_CODE, symbol=bare)
+
+    if q.isdigit():
+        return ParsedQuery(q, QueryKind.DIGITS)
+    return ParsedQuery(q, QueryKind.NAME)
+
+
+# ---------------------------------------------------------------------------
+# 本地查找（同步）
+# ---------------------------------------------------------------------------
+
+
+def _us_only(items: list[Instrument]) -> list[Instrument]:
+    return [i for i in items if is_us_market(i.market)]
+
+
+def _dedup(items: Sequence[Instrument]) -> list[Instrument]:
+    """按 secid 去重并保持首次出现次序。"""
+    seen: OrderedDict[str, Instrument] = OrderedDict()
+    for inst in items:
+        seen.setdefault(inst.secid, inst)
+    return list(seen.values())
+
+
+def _us_symbol_lookup(store: MarketStore, symbol: str) -> list[Instrument]:
+    return _us_only(store.find_by_symbol(symbol))
+
+
+def _local_lookup(store: MarketStore, query: str) -> list[Instrument]:
+    """按分类做本地查找（同步，由上层下放线程）。"""
+    pq = parse_query(query)
+    q = pq.raw
+    match pq.kind:
+        case QueryKind.US_SECID:
+            inst = store.get_instrument(pq.us_secid or "")
+            return [inst] if inst else []
+        case QueryKind.LEGACY_SECID:
+            inst = store.get_instrument(q)
+            return [inst] if inst else []
+        case QueryKind.LEGACY_SUFFIX:
+            inst = store.get_instrument(pq.legacy_secid or "")
+            return [inst] if inst else []
+        case QueryKind.US_SUFFIX:
+            return _us_symbol_lookup(store, pq.symbol or "")
+        case QueryKind.US_COMPACT:
+            # 完整 ticker 的本地精确项优先（真实以 US 开头的 ticker 如 USO）
+            exact = _us_symbol_lookup(store, pq.symbol or "")
+            if exact:
+                return exact
+            seed_secid = US_COMPACT_SHORTCUTS.get(pq.symbol or "")
+            if seed_secid:
+                inst = store.get_instrument(seed_secid)
+                return [inst] if inst else []
+            return []
+        case QueryKind.DIGITS:
+            return store.find_by_symbol(q)
+        case QueryKind.BARE_CODE:
+            symbol = pq.symbol or ""
+            exact = store.find_by_symbol(symbol)
+            if symbol.isalpha():
+                # 纯字母：精确候选在前，再合并旧拼音路径的非 US 候选
+                return _dedup(
+                    exact + store.find_by_pinyin_prefix(symbol, exclude_us=True)
+                )
+            # 带股类后缀：直接精确查找，不走拼音
+            return exact
+        case QueryKind.NAME:
+            non_us = store.find_by_name(q, us_only=False)
+            if non_us:
+                return non_us
+            return store.find_by_name(q, us_only=True)
+    return []
+
+
 def lookup_instruments(store: MarketStore, query: str) -> list[Instrument]:
     """本地解析 query，返回按确定性排序的候选（同步函数，上层下放线程）。
 
-    解析顺序：secid 精确 > 带市场后缀 > 纯数字代码 > 拼音前缀 > 名称。
-    代码命中多条（如 000001 = 平安银行 + 上证指数）时全部返回，由调用方
-    决定是否歧义。
+    解析顺序：secid 精确 > 带市场后缀 > ``CODE.US``/``USCODE`` > 纯数字代码
+    > 裸代码精确 + 拼音前缀 > 名称（非 US 域优先，再 US 域）。代码命中多条
+    （如 000001 = 平安银行 + 上证指数，或 JD = 京东 + A 股拼音）时全部返回，
+    由调用方决定是否歧义。
     """
-    q = query.strip()
-    if not q:
+    if not query or not query.strip():
         return []
+    return _local_lookup(store, query)
 
-    # secid 精确（"1.600519"）
-    if "." in q and q.split(".", 1)[0].isdigit():
-        inst = store.get_instrument(q)
-        if inst is not None:
-            return [inst]
 
-    # 带市场标识（"600519.SH" / "sh600519"）
-    secid = _suffixed_to_secid(q)
-    if secid is not None:
-        inst = store.get_instrument(secid)
-        if inst is not None:
-            return [inst]
+# ---------------------------------------------------------------------------
+# suggest 候选挑选（非 US 旧规则；quotes.py 再导出以保持既有调用兼容）
+# ---------------------------------------------------------------------------
 
-    # 纯数字代码（"600519" / "00700"）
-    if q.isdigit():
-        return store.find_by_symbol(q)
 
-    # 纯 ASCII 字母：拼音前缀（"GZMT"）或指数英文代码（"HSTECH"）
-    if q.isascii() and q.isalpha():
-        return store.find_by_pinyin_prefix(q.upper())
+def suggest_query_for(query: str) -> str:
+    """suggest 实际查询词：secid 形式取东财代码部分（``106.BRK_B``→``BRK_B``，``116.00700``→``00700``）。"""
+    if parse_us_secid_input(query) is not None:
+        return us_request_code(query) or query
+    m = LEGACY_SECID_FORM.match(query)
+    return m.group(1) if m else query
 
-    # 中文名（精确优先，包含兜底）
-    return store.find_by_name(q)
+
+def pick_suggest_result(
+    query: str, results: list[Instrument]
+) -> Instrument | list[Instrument] | None:
+    """从 suggest 候选中挑选解析结果（非 US 旧规则，US 结果由 resolver 先过滤）。
+
+    优先级：secid 精确（query 为 secid 形式时）> 名称精确 > 代码精确
+    > 全部候选（交上层判歧义）。空候选返回 None（上层按 not_found 处理）。
+    """
+    if not results:
+        return None
+    us_secid = parse_us_secid_input(query)
+    if us_secid is not None:
+        # US 显式 secid 委托新规则：按完整 secid 精确筛，无精确则空
+        exact = [r for r in results if r.secid == us_secid]
+        return exact[0] if len(exact) == 1 else None
+    if LEGACY_SECID_FORM.match(query):
+        exact = [r for r in results if r.secid == query]
+        return exact[0] if len(exact) == 1 else results
+    exact_name = [r for r in results if r.name == query]
+    if len(exact_name) == 1:
+        return exact_name[0]
+    if exact_name:
+        return exact_name
+    # 纯代码查询（如 '00700'）会带出同数字串的 A股候选，代码精确的
+    # 候选通常唯一，可直接解析
+    exact_symbol = [r for r in results if r.symbol == query]
+    if len(exact_symbol) == 1:
+        return exact_symbol[0]
+    if exact_symbol:
+        return exact_symbol
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 共享在线解析器
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class InstrumentLookup:
+    """一次解析结果：确定排序的候选、是否用了在线搜索及可选故障说明。
+
+    ``force_ambiguous``：候选来自模糊在线结果时为 True，即便只有一条也不得
+    被当作唯一匹配（quote/history 不自动挑；搜索只作展示）。
+    """
+
+    candidates: list[Instrument]
+    used_online: bool = False
+    note: str | None = None
+    force_ambiguous: bool = False
+    online_failed: bool = False
+
+    @property
+    def resolved(self) -> Instrument | None:
+        if self.force_ambiguous or len(self.candidates) != 1:
+            return None
+        return self.candidates[0]
+
+
+def _failed_lookup(note: str | None = None) -> InstrumentLookup:
+    return InstrumentLookup([], note=note, online_failed=True)
+
+
+class _NegativeCache:
+    """进程内负缓存：限 key 数，过期/最旧淘汰；只缓存“成功响应、无精确 US 候选”的裸拼音探测。"""
+
+    def __init__(self, ttl: float, max_keys: int, clock: Callable[[], float]) -> None:
+        self._ttl = ttl
+        self._max = max_keys
+        self._clock = clock
+        self._entries: OrderedDict[str, float] = OrderedDict()
+
+    def hit(self, key: str) -> bool:
+        expiry = self._entries.get(key)
+        if expiry is None:
+            return False
+        if expiry <= self._clock():
+            self._entries.pop(key, None)
+            return False
+        return True
+
+    def set(self, key: str) -> None:
+        self._entries[key] = self._clock() + self._ttl
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max:
+            self._entries.popitem(last=False)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+class _CallContext:
+    """单次工具调用共享：suggest 预算、并发上限与同词请求复用。"""
+
+    def __init__(self, resolver: InstrumentResolver, deadline: float) -> None:
+        self._resolver = resolver
+        self.deadline = deadline
+        self._sem = asyncio.Semaphore(resolver.suggest_max_concurrency)
+        self._inflight: dict[str, asyncio.Task[list[Instrument] | None]] = {}
+
+    def budget_left(self) -> float:
+        return self.deadline - self._resolver._clock()
+
+    async def suggest(self, query: str) -> list[Instrument] | None:
+        """归一后的同一 suggest 请求在调用内复用；超预算/失败返回 None。"""
+        key = query.strip().upper()
+        task = self._inflight.get(key)
+        if task is None:
+            task = asyncio.ensure_future(self._fetch(query))
+            self._inflight[key] = task
+        remaining = self.budget_left()
+        if remaining <= 0:
+            _cancel_quietly(task)
+            return None
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+        except TimeoutError:
+            _cancel_quietly(task)
+            logger.warning("suggest budget exhausted for %r; cancelling", query)
+            return None
+
+    async def _fetch(self, query: str) -> list[Instrument] | None:
+        provider = self._resolver._provider
+        if provider is None:
+            return None
+        async with self._sem:
+            if self.budget_left() <= 0:
+                return None
+            try:
+                return await provider.fetch_suggest(query)
+            except ProviderError as exc:
+                logger.warning("suggest failed for %r: %s", query, exc)
+                return None
+            except Exception:  # pragma: no cover - 防御：suggest 永不以未捕获异常结束
+                logger.warning("suggest crashed for %r", query, exc_info=True)
+                return None
+
+
+def _cancel_quietly(task: asyncio.Task[list[Instrument] | None]) -> None:
+    if not task.done():
+        task.cancel()
+
+
+class InstrumentResolver:
+    """三工具共用的解析器（每个 service 实例一个，持有进程内负缓存）。"""
+
+    def __init__(
+        self,
+        store: MarketStore,
+        provider: SearchProvider | None,
+        *,
+        suggest_budget: float = SUGGEST_BUDGET_SECONDS,
+        suggest_max_concurrency: int = SUGGEST_MAX_CONCURRENCY,
+        negative_ttl: float = SUGGEST_NEGATIVE_TTL_SECONDS,
+        negative_max_keys: int = SUGGEST_NEGATIVE_MAX_KEYS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._store = store
+        self._provider = provider
+        self.suggest_budget = suggest_budget
+        self.suggest_max_concurrency = suggest_max_concurrency
+        self._clock = clock
+        self._negative = _NegativeCache(negative_ttl, negative_max_keys, clock)
+
+    @property
+    def provider(self) -> SearchProvider | None:
+        return self._provider
+
+    async def lookup(
+        self, query: str, *, for_search: bool = False
+    ) -> InstrumentLookup:
+        ctx = _CallContext(self, self._clock() + self.suggest_budget)
+        return await self._resolve(ctx, query, for_search)
+
+    async def lookup_batch(
+        self, queries: Sequence[str], *, for_search: bool = False
+    ) -> list[InstrumentLookup]:
+        """一次工具调用内批量解析：共享 suggest 预算与并发上限，同词请求复用。"""
+        ctx = _CallContext(self, self._clock() + self.suggest_budget)
+        return list(
+            await asyncio.gather(
+                *(self._resolve(ctx, q, for_search) for q in queries)
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # 内部：按分类分发
+    # ------------------------------------------------------------------
+
+    async def _resolve(
+        self, ctx: _CallContext, query: str, for_search: bool
+    ) -> InstrumentLookup:
+        if not query or not query.strip():
+            return InstrumentLookup([])
+        pq = parse_query(query)
+        local = await asyncio.to_thread(_local_lookup, self._store, query)
+        match pq.kind:
+            case QueryKind.US_SECID:
+                return await self._resolve_us_secid(ctx, pq, local)
+            case QueryKind.US_SUFFIX:
+                return await self._resolve_us_suffix(ctx, pq, local)
+            case QueryKind.US_COMPACT:
+                return await self._resolve_us_compact(ctx, pq, local, for_search)
+            case QueryKind.BARE_CODE:
+                return await self._resolve_bare_code(ctx, pq, local, for_search)
+            case QueryKind.NAME:
+                return await self._resolve_name(ctx, pq, local)
+            case _:
+                return await self._resolve_legacy(ctx, pq, local)
+
+    async def _cache_online(self, inst: Instrument) -> None:
+        """准确在线候选一律回写（含碰撞时得到的精确项）；模糊/拒绝候选不缓存。"""
+        await asyncio.to_thread(self._store.upsert_instrument, inst)
+
+    @staticmethod
+    def _exact_us(results: list[Instrument], symbol: str) -> list[Instrument]:
+        return [r for r in results if is_us_secid(r.secid) and r.symbol == symbol]
+
+    async def _settle_exact_us(
+        self, exact: list[Instrument]
+    ) -> InstrumentLookup:
+        """精确 US 候选：唯一则回写并解析；多于一个（同 ticker 多市场）返回歧义。"""
+        if len(exact) == 1:
+            await self._cache_online(exact[0])
+            return InstrumentLookup([exact[0]], used_online=True)
+        if exact:
+            await asyncio.gather(*(self._cache_online(i) for i in exact))
+            return InstrumentLookup(exact, used_online=True, force_ambiguous=True)
+        return InstrumentLookup([], used_online=True)
+
+    @staticmethod
+    def _same_prefix(results: list[Instrument], symbol: str) -> list[Instrument]:
+        return [r for r in results if r.symbol.upper().startswith(symbol)]
+
+    async def _resolve_us_secid(
+        self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument]
+    ) -> InstrumentLookup:
+        secid = pq.us_secid or ""
+        if local:
+            return InstrumentLookup(local)
+        results = await ctx.suggest(us_request_code(secid) or secid)
+        if results is None:
+            return _failed_lookup(NOTE_US_UNVERIFIED)
+        exact = [r for r in results if r.secid == secid]
+        if exact:
+            await self._cache_online(exact[0])
+            return InstrumentLookup([exact[0]], used_online=True)
+        return InstrumentLookup([], used_online=True)
+
+    async def _resolve_us_suffix(
+        self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument]
+    ) -> InstrumentLookup:
+        symbol = pq.symbol or ""
+        if local:
+            return InstrumentLookup(local)
+        results = await ctx.suggest(display_to_request_code(symbol) or symbol)
+        if results is None:
+            return _failed_lookup(NOTE_US_UNVERIFIED)
+        lookup = await self._settle_exact_us(self._exact_us(results, symbol))
+        if lookup.candidates:
+            return lookup
+        return InstrumentLookup([], used_online=True)
+
+    async def _resolve_us_compact(
+        self,
+        ctx: _CallContext,
+        pq: ParsedQuery,
+        local: list[Instrument],
+        for_search: bool,
+    ) -> InstrumentLookup:
+        full = pq.symbol or ""
+        if local:
+            return InstrumentLookup(local)
+        results = await ctx.suggest(display_to_request_code(full) or full)
+        if results is None:
+            # 完整代码探测报错：保留可用的旧非 US 拼音候选，否则未找到；不猜剥前缀
+            pinyin = await asyncio.to_thread(
+                self._store.find_by_pinyin_prefix, full, exclude_us=True
+            )
+            if pinyin:
+                if not for_search:
+                    logger.warning(
+                        "compact us probe for %r failed online; keeping %d legacy "
+                        "pinyin candidates (use .US to force US)",
+                        full,
+                        len(pinyin),
+                    )
+                return InstrumentLookup(
+                    pinyin, note=NOTE_US_UNVERIFIED if for_search else None
+                )
+            return _failed_lookup(NOTE_USE_DOT_US if for_search else None)
+        lookup = await self._settle_exact_us(self._exact_us(results, full))
+        if lookup.candidates:
+            return lookup
+        stripped = pq.stripped
+        if stripped is None:
+            return InstrumentLookup(
+                [], used_online=True, note=NOTE_USE_DOT_US if for_search else None
+            )
+        # 成功返回无精确项：才允许查询剥去 US 后的本地/在线精确 US 候选
+        local_stripped = await asyncio.to_thread(_us_symbol_lookup, self._store, stripped)
+        if local_stripped:
+            return InstrumentLookup(local_stripped, used_online=True)
+        results2 = await ctx.suggest(display_to_request_code(stripped) or stripped)
+        if results2 is None:
+            return _failed_lookup(NOTE_USE_DOT_US if for_search else None)
+        lookup2 = await self._settle_exact_us(self._exact_us(results2, stripped))
+        if lookup2.candidates:
+            return lookup2
+        return InstrumentLookup(
+            [], used_online=True, note=NOTE_USE_DOT_US if for_search else None
+        )
+
+    async def _resolve_bare_code(
+        self,
+        ctx: _CallContext,
+        pq: ParsedQuery,
+        local: list[Instrument],
+        for_search: bool,
+    ) -> InstrumentLookup:
+        symbol = pq.symbol or ""
+        has_class = has_share_class_suffix(symbol)
+        exact_local = [i for i in local if i.symbol == symbol]
+
+        if len(local) == 1 and exact_local:
+            # 完整 ticker 的本地精确项：完全离线，拼音路径抢不走
+            return InstrumentLookup(local)
+        if len(local) >= 2:
+            # 已知 US 代码与 A 股拼音候选同时存在：明确歧义（exact symbol 在前）
+            return InstrumentLookup(
+                _dedup(exact_local + [i for i in local if i.secid not in {e.secid for e in exact_local}])
+            )
+        if len(local) == 1:
+            # 仅有本地拼音候选：在线补查是否存在精确同名 US ticker
+            if self._negative.hit(symbol):
+                return InstrumentLookup(local)
+            results = await ctx.suggest(symbol)
+            if results is None:
+                if not for_search:
+                    logger.warning(
+                        "US ticker %r unverified (suggest unavailable); returning "
+                        "local match only (use .US to force US)",
+                        symbol,
+                    )
+                return InstrumentLookup(
+                    local, note=NOTE_US_UNVERIFIED if for_search else None
+                )
+            exact_us = self._exact_us(results, symbol)
+            if exact_us:
+                await self._cache_online(exact_us[0])
+                return InstrumentLookup(_dedup(exact_us + local), used_online=True)
+            self._negative.set(symbol)
+            return InstrumentLookup(local, used_online=True)
+
+        # 本地空查询：在线精确 US 优先
+        results = await ctx.suggest(display_to_request_code(symbol) or symbol)
+        if results is None:
+            return _failed_lookup(NOTE_US_UNVERIFIED if for_search else None)
+        lookup = await self._settle_exact_us(self._exact_us(results, symbol))
+        if lookup.candidates:
+            return lookup
+        if has_class:
+            # 带股类点/下划线/连字符只接受精确 US
+            return InstrumentLookup(
+                [], used_online=True, note=NOTE_USE_DOT_US if for_search else None
+            )
+        non_us = [r for r in results if not is_us_secid(r.secid)]
+        picked = pick_suggest_result(pq.raw, non_us)
+        if isinstance(picked, Instrument):
+            await self._cache_online(picked)
+            return InstrumentLookup([picked], used_online=True)
+        # 无精确 US，也无精确非 US：历史非 US suggest 规则（全部候选 → 歧义）
+        legacy_candidates = list(picked) if isinstance(picked, list) else []
+        same_prefix = self._same_prefix(
+            [r for r in results if is_us_secid(r.secid)], symbol
+        )
+        if for_search:
+            candidates = legacy_candidates + [r for r in same_prefix if r.secid not in {c.secid for c in legacy_candidates}]
+            if not candidates:
+                return InstrumentLookup([], used_online=True, note=NOTE_USE_DOT_US)
+            return InstrumentLookup(
+                candidates, used_online=True, note=NOTE_FUZZY_ONLINE, force_ambiguous=True
+            )
+        # quote/history：模糊 US 候选只作歧义候选，绝不当作唯一匹配
+        if legacy_candidates:
+            return InstrumentLookup(legacy_candidates, used_online=True, force_ambiguous=True)
+        if same_prefix:
+            return InstrumentLookup(same_prefix, used_online=True, force_ambiguous=True)
+        return InstrumentLookup([], used_online=True)
+
+    async def _resolve_name(
+        self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument]
+    ) -> InstrumentLookup:
+        if local:
+            return InstrumentLookup(local)
+        results = await ctx.suggest(pq.raw)
+        if results is None:
+            return _failed_lookup()
+        picked = pick_suggest_result(pq.raw, results)  # 允许在线精确美股名
+        if isinstance(picked, Instrument):
+            await self._cache_online(picked)
+            return InstrumentLookup([picked], used_online=True)
+        if isinstance(picked, list):
+            return InstrumentLookup(picked, used_online=True, force_ambiguous=True)
+        return InstrumentLookup([], used_online=True)
+
+    async def _resolve_legacy(
+        self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument]
+    ) -> InstrumentLookup:
+        """数字 / 旧显式 secid / 旧后缀：在线路由禁止拾取美股。"""
+        if local:
+            return InstrumentLookup(local)
+        results = await ctx.suggest(suggest_query_for(pq.raw))
+        if results is None:
+            return _failed_lookup()
+        non_us = [r for r in results if not is_us_secid(r.secid)]
+        picked = pick_suggest_result(pq.raw, non_us)
+        if isinstance(picked, Instrument):
+            await self._cache_online(picked)
+            return InstrumentLookup([picked], used_online=True)
+        if isinstance(picked, list):
+            return InstrumentLookup(picked, used_online=True, force_ambiguous=True)
+        return InstrumentLookup([], used_online=True)
+
+
+__all__ = [
+    "DEFAULT_INDICES",
+    "InstrumentLookup",
+    "InstrumentResolver",
+    "ParsedQuery",
+    "QueryKind",
+    "UNIVERSE_TTL",
+    "lookup_instruments",
+    "parse_query",
+    "pick_suggest_result",
+    "suggest_query_for",
+    "sync_universe",
+    "universe_is_stale",
+]
