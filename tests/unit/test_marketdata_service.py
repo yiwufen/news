@@ -836,3 +836,117 @@ class TestUsSearchPersistence:
         legacy_resolver = InstrumentResolver(legacy_store, cast(SearchProvider, StubEastMoney(suggest_map={"腾讯控股": [hk]})))
         assert [c.secid for c in asyncio.run(legacy_resolver.lookup("腾讯控股", for_search=True)).candidates] == ["116.00700"]
         assert legacy_store.get_instrument("116.00700") is None
+
+    @staticmethod
+    def _gme_fixture_rows() -> tuple[Instrument, Instrument, Instrument]:
+        body = json.loads((FIXTURES / "eastmoney_us_suggest_gme.json").read_text(encoding="utf-8"))
+        rows = parse_suggest_payload(body)
+        gme = next(r for r in rows if r.secid == "106.GME")
+        hk = next(r for r in rows if r.secid == "116.08188")
+        nearby = next(r for r in rows if r.secid == "106.GMED")
+        assert gme.name == "游戏驿站" and hk.market == 116 and nearby.market == 106
+        return gme, hk, nearby
+
+    def test_exact_name_search_keeps_upstream_order_across_cold_warm_and_restart(self, tmp_path: Path) -> None:
+        """复核5 P2-1：精确名称不在首位、混合市场候选——冷库 / 暖库 / 重启后同一查询顺序一致（含 limit=1）。"""
+        gme, hk, nearby = self._gme_fixture_rows()
+        upstream = [hk, gme, nearby, hk]  # 港股伴随项在前 + 重复项
+        db = tmp_path / "order.db"
+        store = MarketStore(db)
+        stub = StubEastMoney(suggest_map={"游戏驿站": upstream})
+        svc = MarketDataService(
+            store, eastmoney=cast(EastMoneyProvider, stub), tencent=cast(TencentProvider, StubTencent()), list_provider=FailingList()
+        )
+        expected = ["116.08188", "106.GME", "106.GMED"]
+
+        def secids(result: dict[str, object]) -> list[str]:
+            return [c["secid"] for c in cast(list[dict[str, Any]], result["candidates"])]
+
+        assert secids(_search(svc, "游戏驿站")) == expected  # 冷库：上游顺序去重，精确项落库、伴随项不落库
+        assert store.get_instrument("106.GME") is not None and store.get_instrument("116.08188") is None
+        assert secids(asyncio.run(svc.search_stocks("游戏驿站", limit=1))) == ["116.08188"]
+        assert secids(_search(svc, "游戏驿站")) == expected  # 暖库：重复搜索不询问，顺序不变
+        assert secids(asyncio.run(svc.search_stocks("游戏驿站", limit=1))) == ["116.08188"]
+        assert stub.suggest_queries == ["游戏驿站"]
+        # 暖库重组用的是当前本地记录（本地已更新的字段以本地为准），位置仍是上游位置
+        store.upsert_instrument(replace(gme, pinyin="YXYZ"))
+        warm = asyncio.run(svc.resolver.lookup("游戏驿站", for_search=True))
+        assert [c.secid for c in warm.candidates] == expected and warm.candidates[1].pinyin == "YXYZ"
+        assert stub.suggest_queries == ["游戏驿站"]
+        # 重启：新 resolver（缓存为空）在同一 SQLite 上重建 service，在线后顺序与冷库一致
+        restarted = MarketDataService(
+            MarketStore(db), eastmoney=cast(EastMoneyProvider, stub), tencent=cast(TencentProvider, StubTencent()), list_provider=FailingList()
+        )
+        assert secids(_search(restarted, "游戏驿站")) == expected
+        assert stub.suggest_queries == ["游戏驿站", "游戏驿站"]
+        # 重启后缓存为空且 suggest 故障：只返回本地精确项；恢复后重新取到伴随项（故障未被缓存为可信空）
+        stub.fail = True
+        offline = MarketDataService(
+            MarketStore(db), eastmoney=cast(EastMoneyProvider, stub), tencent=cast(TencentProvider, StubTencent()), list_provider=FailingList()
+        )
+        assert secids(_search(offline, "游戏驿站")) == ["106.GME"]
+        stub.fail = False
+        assert secids(_search(offline, "游戏驿站")) == expected
+        assert stub.suggest_queries == ["游戏驿站", "游戏驿站", "游戏驿站", "游戏驿站"]
+        assert store.get_instrument("116.08188") is None and store.get_instrument("106.GMED") is None
+
+    def test_local_substring_name_hit_keeps_legacy_offline_semantics(self, tmp_path: Path) -> None:
+        """复核5 P2-2：本地名称包含匹配（部分名称）只返回本地命中，不询问上游、不补候选；精确全等才补候选。"""
+        gme, hk, nearby = self._gme_fixture_rows()
+        store = MarketStore(tmp_path / "partial.db")
+        store.upsert_instrument(gme)
+        store.upsert_instrument(Instrument("1.600519", "600519", 1, "贵州茅台", "GZMT", "stock"))
+        stub = StubEastMoney(suggest_map={"游戏": [hk, nearby], "茅台": [hk], "游戏驿站": [hk, gme, nearby]})
+        svc = MarketDataService(
+            store, eastmoney=cast(EastMoneyProvider, stub), tencent=cast(TencentProvider, StubTencent()), list_provider=FailingList()
+        )
+        assert [c["secid"] for c in _search(svc, "游戏")["candidates"]] == ["106.GME"]  # 暖库部分名称：本地包含匹配
+        assert [c["secid"] for c in _search(svc, "游戏")["candidates"]] == ["106.GME"]
+        assert [c["secid"] for c in _search(svc, "茅台")["candidates"]] == ["1.600519"]  # 旧域部分名称语义不变
+        assert stub.suggest_queries == []
+        assert store.get_instrument("116.08188") is None and store.get_instrument("106.GMED") is None
+        # 精确全等才进入补候选路径，并保持上游顺序
+        assert [c["secid"] for c in _search(svc, "游戏驿站")["candidates"]] == ["116.08188", "106.GME", "106.GMED"]
+        assert stub.suggest_queries == ["游戏驿站"]
+
+    def test_search_candidate_cache_ttl_eviction_and_failure_recovery(self, tmp_path: Path) -> None:
+        """候选缓存 TTL / 容量 / LRU / 只剩精确项 / 故障恢复（经 resolver 真实调用链，可控时钟）。"""
+        entries: dict[str, list[Instrument]] = {}
+        rows: dict[str, list[str]] = {}
+        store = MarketStore(tmp_path / "lifecycle.db")
+        for n, ticker in enumerate(("WAVEA", "WAVEB", "WAVEC"), start=1):
+            old = Instrument(f"116.0900{n}", f"0900{n}", 116, f"Related {n}", None, "stock")
+            us = Instrument(f"105.{ticker}", ticker, 105, f"Target {n}", None, "stock")
+            rows[ticker] = [us.secid, old.secid]
+            entries[ticker] = [old, us] if n < 3 else [us]
+        stub = StubEastMoney(suggest_map=entries)
+        clock = [100.0]
+        resolver = InstrumentResolver(
+            store, cast(SearchProvider, stub), clock=lambda: clock[0], negative_ttl=10, negative_max_keys=2
+        )
+
+        async def search(key: str) -> list[str]:
+            return [c.secid for c in (await resolver.lookup(key, for_search=True)).candidates]
+
+        assert asyncio.run(search("WAVEA")) == rows["WAVEA"]  # 冷库：精确 US 优先
+        assert asyncio.run(search("WAVEB")) == rows["WAVEB"]
+        assert asyncio.run(search("WAVEA")) == rows["WAVEA"]  # 保持 A 最近使用
+        assert asyncio.run(search("WAVEC")) == rows["WAVEC"][:1]  # 只剩精确项也缓存
+        assert asyncio.run(search("WAVEC")) == rows["WAVEC"][:1]
+        assert asyncio.run(search("WAVEA")) == rows["WAVEA"]  # B 被淘汰后 A 仍在
+        assert stub.suggest_queries == ["WAVEA", "WAVEB", "WAVEC"]
+        assert len(resolver._search_extras) == 2
+        assert asyncio.run(search("WAVEB")) == rows["WAVEB"]  # LRU 淘汰后重新在线取回
+        assert stub.suggest_queries == ["WAVEA", "WAVEB", "WAVEC", "WAVEB"]
+        stub.fail = True
+        clock[0] += 9.999
+        assert asyncio.run(search("WAVEA")) == rows["WAVEA"]  # 未到期：命中缓存，故障期间不询问
+        assert stub.suggest_queries.count("WAVEA") == 1
+        clock[0] = 110.0
+        assert asyncio.run(search("WAVEA")) == rows["WAVEA"][:1]  # 到期且故障：只返回本地精确项
+        assert stub.suggest_queries.count("WAVEA") == 2
+        stub.fail = False
+        assert asyncio.run(search("WAVEA")) == rows["WAVEA"]  # 故障未被缓存为可信空
+        assert asyncio.run(search("WAVEA")) == rows["WAVEA"]
+        assert stub.suggest_queries.count("WAVEA") == 3
+        assert all(store.get_instrument(rows[t][-1]) is None for t in rows)  # 旧域伴随项不入库
