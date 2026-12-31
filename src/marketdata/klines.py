@@ -70,8 +70,10 @@ _OVERLAP_CHECK_BARS = 2
 US_CLOSE_TOLERANCE = 0.005000001
 # US failover 全部失败后，每个 secid 缓存失败状态 10 秒（命中仍带 degraded）
 US_FAILURE_CACHE_SECONDS = 10.0
-# 收盘定稿窗口：16:05 刚过的目标 bar 待定稿时按盘中 TTL 轮询，超过此窗口回落到收盘 TTL
+# 收盘定稿轮询窗口：目标 bar 缺失或未定稿时，从 ET 16:00 收盘起（定稿点前
+# 300s）到 16:05 定稿点后 300s 按盘中 TTL 轮询，窗口外回落到收盘 TTL
 US_FINALIZE_POLL_WINDOW_SECONDS = 300.0
+US_FINALIZE_POLL_LEAD_SECONDS = 300.0
 TENCENT_PROVIDER_NAME = "tencent"
 
 
@@ -120,8 +122,10 @@ class KlineService:
         self._us_refresh_at: dict[str, float] = {}
         self._us_backfill_at: dict[str, float] = {}
         self._us_fail_at: dict[str, float] = {}
-        # 最近一次未成功写入的原因（warning, errors），按 secid；TTL 命中期间持续带 degraded
+        # 最近一次尾部刷新未成功写入的原因（warning, errors），按 secid；TTL 命中期间持续带 degraded
         self._us_last_failure: dict[str, tuple[str | None, list[str]]] = {}
+        # 旧区间全量补齐失败的原因，按 secid，单独由补齐 TTL 管理（不阻断尾部刷新）
+        self._us_backfill_failure: dict[str, tuple[str | None, list[str]]] = {}
         # 测试可注入的“当前时刻”与单调时钟（TTL / 失败缓存判定）
         self._now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
         self._mono: Callable[[], float] = time.monotonic
@@ -328,37 +332,45 @@ class KlineService:
         }
 
     def _us_refresh_ttl(
-        self, secid: str, now: datetime, pending_final_date: str | None
+        self, secid: str, now: datetime, poll_date: str | None
     ) -> float:
-        """按 secid 的刷新 TTL：收盘定稿窗口内按盘中 TTL，其余按开盘状态。"""
+        """按 secid 的刷新 TTL：收盘定稿轮询窗口内按盘中 TTL，其余按开盘状态。
+
+        ``poll_date`` 是正在等待收盘 bar 的交易日（本地尾日未定稿，或目标日
+        尚无 bar）。窗口从该日 ET 16:00 收盘起、到 16:05 定稿点后
+        ``US_FINALIZE_POLL_WINDOW_SECONDS`` 止：收盘后到定稿点之间上游可能
+        尚未给出当日 bar，也按盘中 TTL 轮询，使 16:05 起首次可得的当日 bar
+        能被及时取回，而不是等满收盘 TTL。
+        """
         base = quote_ttl_seconds(secid, self._settings, now=now)
-        if pending_final_date is None:
+        if poll_date is None:
             return base
         try:
-            threshold = us_kline_finalize_instant(pending_final_date)
+            threshold = us_kline_finalize_instant(poll_date)
         except ValueError:
             return base
         elapsed = (now - threshold).total_seconds()
-        if 0 <= elapsed <= US_FINALIZE_POLL_WINDOW_SECONDS:
+        if -US_FINALIZE_POLL_LEAD_SECONDS <= elapsed <= US_FINALIZE_POLL_WINDOW_SECONDS:
             return min(self._settings.quote_ttl_open, self._settings.quote_ttl_closed)
         return base
 
     def _us_refresh_due(
-        self, secid: str, now: datetime, *, pending_final_date: str | None = None
+        self, secid: str, now: datetime, *, poll_date: str | None = None
     ) -> bool:
-        """按 secid 的 TTL 限频；失败缓存期内不再盲拉（调用方据此带 degraded）。
+        """按 secid 的 TTL 限频；尾部刷新失败窗口期内不再盲拉（调用方据此带 degraded）。
 
-        ``pending_final_date``：本地最新 bar 尚未定稿的日期；16:05 刚过的
-        定稿窗口内用盘中 TTL，使收盘版能及时落库而不是等满收盘 TTL。
+        ``poll_date``：本地最新 bar 尚未定稿的日期，或尚未有 bar 的目标日；
+        收盘定稿轮询窗口内用盘中 TTL，使收盘版能及时落库。
         """
         if self._us_in_failure_cache(secid):
             return False
         last = self._us_refresh_at.get(secid)
         if last is None:
             return True
-        return self._mono() - last >= self._us_refresh_ttl(secid, now, pending_final_date)
+        return self._mono() - last >= self._us_refresh_ttl(secid, now, poll_date)
 
     def _us_backfill_due(self, secid: str) -> bool:
+        """旧区间全量补齐按收盘 TTL 单独限频（与尾部刷新的失败窗口互不影响）。"""
         last = self._us_backfill_at.get(secid)
         return last is None or self._mono() - last >= self._settings.quote_ttl_closed
 
@@ -430,9 +442,9 @@ class KlineService:
             pending_final = state.finalized_through != local_max
             range_reaches_tail = effective_end >= local_max_s
             if range_reaches_tail and (local_max_s < target or pending_final):
-                if self._us_refresh_due(
-                    secid, now, pending_final_date=local_max_s if pending_final else None
-                ):
+                # 正在等待收盘 bar 的日期：目标日尚无 bar 时按目标日算定稿轮询窗口
+                poll_date = target if local_max_s < target else (local_max_s if pending_final else None)
+                if self._us_refresh_due(secid, now, poll_date=poll_date):
                     days = _days_between(local_max_s or target, target)
                     lmt = min(int(days * 1.6) + 30, FULL_HISTORY_LMT)
                     self._us_refresh_at[secid] = self._mono()
@@ -481,7 +493,9 @@ class KlineService:
                         warning = last_failure[0]
             # 请求区间不触及尾部：已完成的缓存 bar 原样返回
 
-        # 备源有界序列：请求区间超出已知范围时按收盘 TTL 对主源发起一次全量补齐
+        # 备源有界序列：请求区间超出已知范围时按收盘 TTL 对主源发起一次全量补齐。
+        # 补齐失败只记入补齐状态（按补齐 TTL 重试），不写入尾部刷新的失败窗口，
+        # 否则旧区间的一次失败会阻断本可成功的近期定稿刷新
         if state.limited:
             count_in_range = await asyncio.to_thread(
                 self._store.count_klines_range, secid, start, effective_end
@@ -509,17 +523,18 @@ class KlineService:
                             degraded = False
                             warning = None
                             self._clear_us_failure(secid)
+                            self._us_backfill_failure.pop(secid, None)
                             logger.info(
                                 "domain=history operation=backfill provider=%s secid=%s "
                                 "bars=%d limited_cleared=True",
                                 fsource, secid, len(full),
                             )
                         else:
-                            self._record_us_failure(secid, _errors, warning=(
-                                "主源全量补齐未覆盖本地备源序列，本地序列保持不变"
-                            ))
+                            self._us_backfill_failure[secid] = (
+                                "主源全量补齐未覆盖本地备源序列，本地序列保持不变", list(_errors)
+                            )
                     elif full is None:
-                        self._record_us_failure(secid, _errors)
+                        self._us_backfill_failure[secid] = (None, list(_errors))
                 if state.limited:
                     degraded = True
                     warning = (
@@ -532,7 +547,7 @@ class KlineService:
         )
         if degraded and not bars:
             # 交集为空：不能用 count=0 假装无历史（备源覆盖不足与双源故障文案分别准确）
-            last_failure = self._us_last_failure.get(secid)
+            last_failure = self._us_last_failure.get(secid) or self._us_backfill_failure.get(secid)
             return self._us_unavailable_error(
                 secid,
                 last_failure[1] if last_failure else [],

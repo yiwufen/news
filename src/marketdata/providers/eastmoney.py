@@ -74,7 +74,11 @@ KLINE_MAX_BARS = 6500
 
 
 def _num(v: object) -> float | None:
-    """东财 fltt=2 下数值字段；停牌/缺失时为 '-' 或异常类型。"""
+    """东财 fltt=2 下数值字段；停牌/缺失时为 '-' 或异常类型 → None。
+
+    JSON 整数过大时 ``float()`` 抛 ``OverflowError``：这是越界数值而非停牌占位，
+    由调用方决定是整包失败（旧域）还是按行隔离（US 子批）。
+    """
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         f = float(v)
         return f if math.isfinite(f) else None
@@ -93,6 +97,44 @@ def _row_time(ts: int, tz: timezone) -> datetime:
     return datetime.fromtimestamp(ts, tz=tz)
 
 
+def _quote_from_row(
+    item: dict[str, Any],
+    *,
+    secid: str,
+    display: str,
+    name: str,
+    currency: Literal["CNY", "HKD", "USD"] | None,
+    tz: timezone,
+    us_row: bool,
+) -> Quote:
+    """单行数值转换与派生计算；越界数值（OverflowError）由调用方按行隔离。"""
+    market_time = to_us_eastern(_row_time(item["f124"], tz)) if us_row else _row_time(item["f124"], tz)
+    price = _num(item.get("f2"))
+    pre_close = _num(item.get("f18"))
+    change = (
+        round(price - pre_close, 4)
+        if price is not None and pre_close is not None
+        else None
+    )
+    return Quote(
+        secid=secid,
+        symbol=display,
+        name=name,
+        price=price,
+        change=change,
+        change_pct=_num(item.get("f3")),
+        open=_num(item.get("f17")),
+        high=_num(item.get("f15")),
+        low=_num(item.get("f16")),
+        pre_close=pre_close,
+        volume=_num(item.get("f5")),
+        amount=_num(item.get("f6")),
+        market_time=market_time,
+        source="eastmoney",
+        currency=currency,
+    )
+
+
 def parse_quote_payload(
     payload: dict[str, Any], *, isolate_bad_rows: bool = False
 ) -> dict[str, Quote]:
@@ -104,9 +146,11 @@ def parse_quote_payload(
     A/H/指数口径（CST 时间）。
 
     ``isolate_bad_rows``（US 子批使用）：部分畸形 US 响应只隔离坏行并记录
-    日志，仍尝试备源补其缺口；全部行都畸形则为源失败。时间戳越界等
-    转换错误同样按行隔离。响应正常但 ``diff`` 为空集合返回空 dict（区分
-    无数据）；顶层不是对象、``data`` 不是对象为整体 schema 错误。
+    日志，仍尝试备源补其缺口；全部行都畸形则为源失败。时间戳越界、数值
+    溢出（如 ``f2=10**400`` 的 ``OverflowError``）等转换错误同样按行隔离，
+    同批正常标的保留；停牌占位 ``-`` 不是坏行（字段为 None）。响应正常但
+    ``diff`` 为空集合返回空 dict（区分无数据）；顶层不是对象、``data`` 不是
+    对象为整体 schema 错误。
     """
     _as_object(payload, "quote")
     if payload.get("rc") != 0:
@@ -167,41 +211,21 @@ def parse_quote_payload(
             tz = _CST
 
         try:
-            market_time = to_us_eastern(_row_time(ts, tz)) if us_row else _row_time(ts, tz)
+            quotes[secid] = _quote_from_row(
+                item, secid=secid, display=display, name=name,
+                currency=currency, tz=tz, us_row=us_row,
+            )
         except (ValueError, OverflowError, OSError) as exc:
-            # epoch 越界等转换错误：US 子批按行隔离，不让一行中断整批
+            # 时间戳越界、数值溢出（如 f2=10**400）等转换错误：US 子批按行隔离，
+            # 只丢该标的并交备源补缺；旧域保持整包失败
             if isolate_bad_rows:
                 bad_rows += 1
                 logger.warning(
-                    "eastmoney quote row %s isolated: bad f124 timestamp (%s)", secid, exc
+                    "eastmoney quote row %s isolated: bad field value (%s: %s)",
+                    secid, type(exc).__name__, exc,
                 )
                 continue
-            raise ValueError(f"eastmoney quote row {secid} bad timestamp: {exc}") from exc
-
-        price = _num(item.get("f2"))
-        pre_close = _num(item.get("f18"))
-        change = (
-            round(price - pre_close, 4)
-            if price is not None and pre_close is not None
-            else None
-        )
-        quotes[secid] = Quote(
-            secid=secid,
-            symbol=display,
-            name=name,
-            price=price,
-            change=change,
-            change_pct=_num(item.get("f3")),
-            open=_num(item.get("f17")),
-            high=_num(item.get("f15")),
-            low=_num(item.get("f16")),
-            pre_close=pre_close,
-            volume=_num(item.get("f5")),
-            amount=_num(item.get("f6")),
-            market_time=market_time,
-            source="eastmoney",
-            currency=currency,
-        )
+            raise ValueError(f"eastmoney quote row {secid} bad field value: {exc}") from exc
     if bad_rows and not quotes:
         raise ValueError(f"eastmoney quote: all {bad_rows} rows malformed")
     return quotes

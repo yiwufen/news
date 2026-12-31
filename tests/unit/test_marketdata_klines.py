@@ -914,6 +914,96 @@ class TestFinalizeOnlyFromWrittenBars:
         assert us_kline_finalize_instant("2026-07-01") == datetime(2026, 7, 1, 20, 5, tzinfo=UTC)
 
 
+class TestFinalizePollWindow:
+    """盲审复核 P2-1：当日 bar 尚缺时，定稿轮询窗口从 ET 16:00 收盘起算而非 16:05。"""
+
+    def test_missing_target_bar_polled_from_close_and_finalizes_at_1605(self, tmp_path: Path) -> None:
+        store = MarketStore(tmp_path / "m.db")
+        store.insert_klines([_bar(_D28, 100), _bar(_D29, 100)], us_state=USHistoryState(False, _D29))
+        tail = [_bar(_D28, 100), _bar(_D29, 100)]
+        em = ScriptedHistory("eastmoney", tail, tail + [_bar(_D30, 102)], [])
+        instant = [_z(2026, 12, 30, 21, 4)]  # 16:04 EST：上游还只有 29 日
+        svc, clock = _us_service(store, em, FakeUSHistory("tencent", [], max_bars=800), instant[0])
+        svc._now = lambda: instant[0]
+        r1 = _hist(svc, "105.NVDA")
+        assert r1["last_date"] == _D29 and em.calls == [31]
+        # 实际经过 60s 到 16:05：当日 bar 首次可得，按盘中 TTL 立即刷新并定稿
+        instant[0], clock[0] = _z(2026, 12, 30, 21, 5), clock[0] + 60
+        r2 = _hist(svc, "105.NVDA")
+        assert r2["last_date"] == _D30 and r2["bars"][-1]["close"] == 102 and em.calls == [31, 31]
+        assert store.get_us_history_state("105.NVDA").finalized_through == _D30
+        instant[0], clock[0] = _z(2026, 12, 30, 21, 14), clock[0] + 540
+        _hist(svc, "105.NVDA")
+        assert len(em.calls) == 2  # 已定稿：不再拉
+
+    def test_lead_window_refreshes_by_open_ttl_before_threshold_only(self, tmp_path: Path) -> None:
+        store = MarketStore(tmp_path / "m.db")
+        store.insert_klines([_bar(_D28, 100), _bar(_D29, 100)], us_state=USHistoryState(False, _D29))
+        tail = [_bar(_D28, 100), _bar(_D29, 100)]
+        em = ScriptedHistory("eastmoney", tail, tail + [_bar(_D30, 102)], tail + [_bar(_D30, 102)])
+        instant = [_z(2026, 12, 30, 21, 2)]  # 16:02 EST：收盘后、定稿点前
+        svc, clock = _us_service(store, em, FakeUSHistory("tencent", [], max_bars=800), instant[0])
+        svc._now = lambda: instant[0]
+        _hist(svc, "105.NVDA")
+        instant[0], clock[0] = _z(2026, 12, 30, 21, 2) + timedelta(seconds=11), clock[0] + 11
+        _hist(svc, "105.NVDA")
+        assert em.calls == [31, 31]  # 窗口内按盘中 TTL(10s) 刷新，而不是等收盘 TTL(600s)
+        assert store.get_us_history_state("105.NVDA").finalized_through == _D29  # 定稿点前写入的 30 日 bar 仍待定稿
+        # 到 16:05 定稿点：再次按盘中 TTL 刷新 → 收盘版定稿
+        instant[0], clock[0] = _z(2026, 12, 30, 21, 5), clock[0] + 179
+        r3 = _hist(svc, "105.NVDA")
+        assert r3["bars"][-1]["close"] == 102 and em.calls == [31, 31, 30]
+        assert store.get_us_history_state("105.NVDA").finalized_through == _D30
+        # 窗口外（16:11 起，当日 bar 仍缺）：回落收盘 TTL
+        store2 = MarketStore(tmp_path / "late.db")
+        store2.insert_klines([_bar(_D28, 100), _bar(_D29, 100)], us_state=USHistoryState(False, _D29))
+        em2 = ScriptedHistory("eastmoney", tail, tail)
+        late = [_z(2026, 12, 30, 21, 11)]
+        svc2, clock2 = _us_service(store2, em2, FakeUSHistory("tencent", [], max_bars=800), late[0])
+        svc2._now = lambda: late[0]
+        _hist(svc2, "105.NVDA")
+        late[0], clock2[0] = _z(2026, 12, 30, 21, 11) + timedelta(seconds=11), clock2[0] + 11
+        _hist(svc2, "105.NVDA")
+        assert em2.calls == [31]
+
+
+class TestBackfillFailureIsolation:
+    """盲审复核 P2-2：旧区间回填失败只按补齐 TTL 管理，不阻断可成功的近期定稿刷新。"""
+
+    def test_old_range_failure_does_not_block_recent_finalize_refresh(self, tmp_path: Path) -> None:
+        store = MarketStore(tmp_path / "m.db")
+        store.insert_klines(
+            [_bar(_D28, 125), _bar(_D29, 126), _bar(_D30, 129)],  # 腾讯有界缓存，30 日暂定收盘价
+            us_state=USHistoryState(True, _D29),
+        )
+        em = ScriptedHistory(
+            "eastmoney", None, [_bar(_D28, 125), _bar(_D29, 126), _bar(_D30, 131)],
+            [_bar(_D28, 125), _bar(_D29, 126), _bar(_D30, 131)],
+        )
+        svc, clock = _us_service(store, em, FakeUSHistory("tencent", [], max_bars=800), _AFTER_CLOSE_1606)
+        old = dict(start="2020-01-01", end="2020-01-10")
+        r1 = _hist(svc, "105.NVDA", **old)
+        assert "error" in r1 and em.calls == [6500]  # 旧区间全量回填失败 → 结构化 error
+        clock[0] += 1  # 1 秒后：失败窗口内，但近期定稿刷新不受旧区间失败影响
+        r2 = _hist(svc, "105.NVDA", start=_D30)
+        assert r2["bars"][-1]["close"] == 131 and "degraded" not in r2 and em.calls == [6500, 30]
+        assert store.get_us_history_state("105.NVDA").finalized_through == _D30
+        clock[0] += 10
+        _hist(svc, "105.NVDA", start=_D30)
+        assert len(em.calls) == 2  # 已定稿不再拉
+        # 旧区间重复查询：补齐 TTL 内不再全量拉，仍带备源有界序列的降级说明
+        r3 = _hist(svc, "105.NVDA")
+        assert r3["degraded"] is True and "备源有限序列" in r3["warning"] and len(em.calls) == 2
+        assert "error" in _hist(svc, "105.NVDA", **old)
+        # 补齐 TTL 到期后重试补齐：成功 → 有界标记与降级解除
+        clock[0] += 600
+        r4 = _hist(svc, "105.NVDA", start="2020-01-01")
+        assert "degraded" not in r4 and r4["last_date"] == _D30 and em.calls == [6500, 30, 6500]
+        assert store.get_us_history_state("105.NVDA") == USHistoryState(False, _D30)
+        # 近期刷新自身失败仍按其失败窗口回放（与补齐状态互不干扰）
+        assert svc._us_backfill_failure == {}  # type: ignore[attr-defined]
+
+
 class TestRebuildSkippedDegraded:
     def test_coverage_shortfall_marks_degraded_and_persists_until_recovered(self, tmp_path: Path) -> None:
         store = MarketStore(tmp_path / "m.db")
@@ -957,7 +1047,7 @@ class TestRebuildSkippedDegraded:
         tx = ScriptedHistory("tencent", None, [])
         svc, clock = _us_service(store, em, tx, _AFTER_CLOSE_1606)
         assert _hist(svc, "105.NVDA")["degraded"] is True
-        clock[0] += 11
+        clock[0] += 5  # 定稿轮询窗口内按盘中 TTL(10s)：仍是 TTL 命中
         assert _hist(svc, "105.NVDA")["degraded"] is True  # TTL 命中：失败状态持续可见
         clock[0] += 600
         assert "degraded" not in _hist(svc, "105.NVDA")

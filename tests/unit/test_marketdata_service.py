@@ -471,11 +471,20 @@ class TestUsFacade:
         assert [c["secid"] for c in _search(svc, "80700")["candidates"]] == ["116.80700", "116.00700", "1.600869"]
         # 裸代码有精确 US（冷库）：搜索精确在前、旧域候选在后
         assert [c["secid"] for c in _search(svc, "PYPL")["candidates"]] == ["105.PYPL", "116.00700"]
+        # 重复搜索仍展示完整列表（与基线一致：搜索不回写，不因上次搜索而缩窄）
+        assert [c["secid"] for c in _search(svc, "80700")["candidates"]] == ["116.80700", "116.00700", "1.600869"]
+        assert [c["secid"] for c in _search(svc, "腾讯控股")["candidates"]] == ["116.00700", "116.80700"]
+        assert [c["secid"] for c in _search(svc, "PYPL")["candidates"]] == ["105.PYPL", "116.00700"]
+        assert stub.suggest_calls == 6  # 六次搜索各一次且都不回写
         # quote/history：名称/代码精确唯一即可解析，绝不被列表歧义拖累
         assert asyncio.run(svc.resolve_one("腾讯控股")) == hk1
         assert asyncio.run(svc.resolve_one("80700")) == hk2
         assert asyncio.run(svc.resolve_one("PYPL")) == pypl
-        assert stub.suggest_calls == 3  # 三次搜索各一次；精确项已回写，单标的解析完全离线
+        assert stub.suggest_calls == 9  # 解析各在线一次并回写
+        assert asyncio.run(svc.resolve_one("腾讯控股")) == hk1
+        assert asyncio.run(svc.resolve_one("80700")) == hk2
+        assert asyncio.run(svc.resolve_one("PYPL")) == pypl
+        assert stub.suggest_calls == 9  # 解析已回写：重复解析完全离线
         # 同样输入在 quote 入口冷库下也只取精确项（对照搜索的列表）
         fresh = MarketStore(tmp_path / "cold.db")
         svc2 = self._service(fresh, StubEastMoney(suggest_map={"80700": [hk2, hk1, a_share]}))
@@ -491,7 +500,10 @@ class TestUsFacade:
         assert [c["secid"] for c in _search(svc, "ZM")["candidates"]] == ["105.ZM"]  # 裸代码冷库有精确 US：不展示模糊 US（ETF/同前缀）
         assert [c["secid"] for c in _search(svc, "ZM.US")["candidates"]] == ["105.ZM"]  # .US 形式：只认精确 US
         assert [c["secid"] for c in _search(svc, "NVDA")["candidates"]] == ["105.NVDA"]  # 种子精确本地命中：完全离线
-        assert stub.suggest_queries == ["TLT", "ZM"]  # 本地命中不再打上游
+        assert stub.suggest_queries == ["TLT", "ZM", "ZM"]  # 搜索不回写：.US 搜索再次在线确认；种子命中不打上游
+        assert asyncio.run(svc.resolve_one("ZM")) == zm
+        assert stub.suggest_queries == ["TLT", "ZM", "ZM", "ZM"]  # 单标的解析在线一次并回写
+        assert asyncio.run(svc.resolve_one("ZM")) == zm and len(stub.suggest_queries) == 4  # 之后离线
 
     def test_us_compact_restores_legacy_pinyin_on_trusted_empty_and_failure(self, tmp_path: Path) -> None:
         """盲审 P2-5：US 紧凑写法未命中任何 US ticker 时，原 A 股拼音候选不因在线状态丢失。"""
@@ -513,6 +525,44 @@ class TestUsFacade:
         assert isinstance(asyncio.run(svc2.resolve_one("USABC")), Instrument)
         # 真实以 US 开头的 US ticker 不受影响：USO 走种子快捷完全离线
         assert [c["secid"] for c in _search(svc, "USO")["candidates"]] == ["107.USO"]
+
+    def test_legacy_search_keeps_full_list_on_repeat_ambiguity_and_ascii_names(self, tmp_path: Path) -> None:
+        """盲审复核 P2-3：旧域搜索不做精确择一、不回写——重复查询、多个精确候选、纯 ASCII
+        名称都按上游顺序去重展示全部候选；quote/history 仍精确匹配。"""
+        exact = Instrument("116.00700", "00700", 116, "Tencent Holdings", "TXKG", "stock")
+        other = Instrument("116.80700", "80700", 116, "Tencent Holdings-R", "TXKGR", "stock")
+        word = Instrument("116.00900", "00900", 116, "Tencent", None, "stock")  # 与 exact 不同 secid，避免回写互相覆盖
+        bank = Instrument("0.000001", "000001", 0, "平安银行", None, "stock")
+        index = Instrument("1.000001", "000001", 1, "上证指数", None, "index")
+        extra = Instrument("0.000010", "000010", 0, "相关标的", None, "stock")
+        stub = StubEastMoney(suggest_map={
+            "Tencent Holdings": [other, exact], "TENCENT": [other, word],  # 裸代码路径按大写 ticker 询问
+            "000001": [extra, bank, index, extra],
+        })
+        svc = self._service(MarketStore(tmp_path / "cold.db"), stub)
+        # 名称搜索：首次与重复查询都是上游顺序去重后的完整列表（不因唯一精确命中而折叠）
+        first = [c["secid"] for c in _search(svc, "Tencent Holdings")["candidates"]]
+        assert first == ["116.80700", "116.00700"]
+        assert [c["secid"] for c in _search(svc, "Tencent Holdings")["candidates"]] == first
+        # 纯 ASCII 英文名称（走裸代码路径）：同样展示全部候选，重复一致
+        assert [c["secid"] for c in _search(svc, "Tencent")["candidates"]] == ["116.80700", "116.00900"]
+        assert [c["secid"] for c in _search(svc, "Tencent")["candidates"]] == ["116.80700", "116.00900"]
+        # 冷库数字、多个同码精确项：全部非 US 候选按上游顺序展示（含相关项），不只两个同码项
+        assert [c["secid"] for c in _search(svc, "000001")["candidates"]] == ["0.000010", "0.000001", "1.000001"]
+        assert stub.suggest_calls == 5  # 搜索不回写：每次都询问上游
+        # quote/history：精确匹配规则不变
+        assert asyncio.run(svc.resolve_one("Tencent Holdings")) == exact
+        assert asyncio.run(svc.resolve_one("Tencent")) == word
+        ambiguous = asyncio.run(svc.resolve_one("000001"))
+        assert isinstance(ambiguous, dict)
+        ambiguous_secids = {c["secid"] for c in cast(list[dict[str, Any]], ambiguous["candidates"])}
+        assert ambiguous_secids == {"0.000001", "1.000001"}  # 两个同码精确项构成歧义，相关项不算
+        assert stub.suggest_calls == 8  # 单标的解析在线一次并回写
+        assert asyncio.run(svc.resolve_one("Tencent Holdings")) == exact
+        assert stub.suggest_calls == 8  # 之后离线
+        # 回写后的本地命中是基线行为（本地有则只展示本地），不再打上游
+        assert [c["secid"] for c in _search(svc, "Tencent Holdings")["candidates"]] == ["116.00700"]
+        assert stub.suggest_calls == 8
 
     def test_us_provider_chain_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         em, tx = EastMoneyProvider(), TencentProvider()

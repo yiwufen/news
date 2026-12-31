@@ -931,12 +931,22 @@ def _mutated_ulist(**changes: object) -> dict[str, Any]:
     return payload
 
 
+def _mutated_open_ulist(**changes: object) -> dict[str, Any]:
+    """真实盘中 ulist（NVDA + SPY），只改 NVDA 行。"""
+    import copy
+
+    payload = copy.deepcopy(cast(dict[str, Any], _load_json("eastmoney_us_ulist_open.json")))
+    row = next(r for r in cast(list[dict[str, Any]], payload["data"]["diff"]) if r["f12"] == "NVDA")
+    row.update(changes)
+    return payload
+
+
 class TestEastMoneyMalformedPackets:
     def test_out_of_range_timestamp_row_is_isolated_not_fatal(self) -> None:
         payload = _mutated_ulist(f124=10 ** 30)
         quotes = parse_quote_payload(payload, isolate_bad_rows=True)
         assert set(quotes) == {"107.SPY", "105.QQQ", "106.BRK_B", "105.TLT"}  # 只隔离 NVDA 行
-        with pytest.raises(ValueError, match="bad timestamp"):
+        with pytest.raises(ValueError, match="bad field value"):
             parse_quote_payload(payload)  # 旧域严格：整包失败，且不是 OverflowError 冒出
         negative = _mutated_ulist(f124=-(10 ** 30))
         assert "105.NVDA" not in parse_quote_payload(negative, isolate_bad_rows=True)
@@ -983,6 +993,29 @@ class TestEastMoneyMalformedPackets:
         provider = EastMoneyProvider(transport=transport, gate=USRequestGate(min_interval=0.0))
         quotes = asyncio.run(provider.fetch_quotes(["105.NVDA", "107.SPY"]))
         assert set(quotes) == {"107.SPY"}  # 坏行被隔离，不冒出 OverflowError
+
+    def test_numeric_field_overflow_isolates_only_that_row(self) -> None:
+        """盲审复核 P1-2：报价字段数值溢出只丢该标的，同批正常标的保留主源；停牌占位不是坏行。"""
+        payload = _mutated_open_ulist(f2=10 ** 400)  # 合法 JSON 整数，float() 溢出
+        quotes = parse_quote_payload(payload, isolate_bad_rows=True)
+        assert set(quotes) == {"107.SPY"} and quotes["107.SPY"].price == pytest.approx(721.92)
+        for field in ("f18", "f5", "f6", "f3", "f15"):
+            assert set(parse_quote_payload(_mutated_open_ulist(**{field: 10 ** 400}), isolate_bad_rows=True)) == {"107.SPY"}
+        with pytest.raises(ValueError, match="bad field value"):
+            parse_quote_payload(payload)  # 旧域严格：整包失败，不是 OverflowError 冒出
+        # 停牌占位 "-"：行保留、字段为 None（不是坏行）
+        suspended = parse_quote_payload(_mutated_open_ulist(f2="-", f18="-", f3="-"), isolate_bad_rows=True)
+        assert suspended["105.NVDA"].price is None and suspended["105.NVDA"].change is None
+        assert suspended["105.NVDA"].volume == pytest.approx(43719264)
+        # 非有限浮点（inf/nan）同样按占位处理而不是崩溃
+        weird = json.loads(json.dumps(_mutated_open_ulist(f2=1e308, f18=-1e308)).replace("1e+308", "1e400"))
+        assert "105.NVDA" in parse_quote_payload(weird, isolate_bad_rows=True)
+
+    def test_provider_keeps_healthy_rows_when_one_overflows(self) -> None:
+        transport, _ = _mock([httpx.Response(200, json=_mutated_open_ulist(f2=10 ** 400))])
+        provider = EastMoneyProvider(transport=transport, gate=USRequestGate(min_interval=0.0))
+        quotes = asyncio.run(provider.fetch_quotes(["105.NVDA", "107.SPY"]))
+        assert set(quotes) == {"107.SPY"} and quotes["107.SPY"].source == "eastmoney"
 
 
 class TestTencentNonProtocolBody:
@@ -1124,3 +1157,120 @@ class TestGateWaiterHandoff:
 
         asyncio.run(run())
         assert order == ["racer", "queued-timeout"]
+
+    def test_two_slots_three_waiters_normal_handoff_all_acquire(self) -> None:
+        """盲审复核 P1-1：多槽同时释放、无人取消时，正常排队者依序承接空槽，不空转到超时。"""
+        gate = USRequestGate(min_interval=0.0, max_inflight=2, max_queue_wait=0.15)
+        acquired: list[int] = []
+        hold = asyncio.Event()
+
+        async def contender(index: int) -> str:
+            try:
+                await gate.acquire("probe", provider="p")
+            except ProviderError:
+                return "local limit"
+            try:
+                acquired.append(index)
+                await hold.wait()  # 持有直到测试放行，中间断言不依赖调度快慢
+                return "acquired"
+            finally:
+                gate.release("probe")
+
+        async def run() -> None:
+            await gate.acquire("probe", provider="holder")
+            await gate.acquire("probe", provider="holder")
+            waiters = [asyncio.ensure_future(contender(i)) for i in range(3)]
+            await asyncio.sleep(0)
+            gate.release("probe")  # 只释放一个槽
+            await asyncio.sleep(0.02)
+            assert acquired == [0]  # 队首已承接空槽，其余仍在排队（而不是三个都睡到排队超时）
+            assert gate.inflight("probe") == 2 and not waiters[1].done()
+            hold.set()  # 放行后串行交接：0 → 1 → 2 依序取得
+            results = await asyncio.gather(*waiters)
+            assert results == ["acquired"] * 3
+            gate.release("probe")
+
+        asyncio.run(run())
+        assert acquired == [0, 1, 2]
+        assert gate.inflight("probe") == 0 and not gate._endpoints["probe"].waiters  # type: ignore[attr-defined]
+
+    def test_both_slots_released_together_hand_two_waiters(self) -> None:
+        gate = USRequestGate(min_interval=0.0, max_inflight=2, max_queue_wait=0.5)
+        order: list[str] = []
+
+        async def holder() -> None:
+            await gate.acquire("probe", provider="h")
+
+        hold = asyncio.Event()
+
+        async def waiter(tag: str) -> None:
+            await gate.acquire("probe", provider=tag)
+            order.append(tag)
+            await hold.wait()  # 持有直到测试放行，避免释放事件干扰交接断言
+            gate.release("probe")
+
+        async def run() -> None:
+            h1, h2 = asyncio.ensure_future(holder()), asyncio.ensure_future(holder())
+            await asyncio.gather(h1, h2)
+            w1, w2, w3 = (asyncio.ensure_future(waiter(t)) for t in ("w1", "w2", "w3"))
+            await asyncio.sleep(0)
+            gate.release("probe")
+            gate.release("probe")  # 两槽同时释放 → 两个等待者各承接一个
+            await asyncio.sleep(0.01)
+            assert order == ["w1", "w2"] and gate.inflight("probe") == 2
+            assert not w3.done()  # 第三个仍排队：两槽已被承接，没有超发
+            hold.set()
+            await asyncio.wait_for(asyncio.gather(w1, w2), 1.0)
+            await asyncio.wait_for(w3, 1.0)
+            gate.release("probe")
+
+        asyncio.run(run())
+        assert order == ["w1", "w2", "w3"]
+
+    def test_new_arrival_queues_behind_woken_waiter(self) -> None:
+        """新请求尊重队列顺序：有排队者（含已被唤醒尚未恢复的队首）时排到队尾，不抢空槽。"""
+        gate = USRequestGate(min_interval=0.0, max_inflight=1, max_queue_wait=1.0)
+        order: list[str] = []
+
+        async def run() -> None:
+            await gate.acquire("probe", provider="holder")
+            first = asyncio.ensure_future(gate.acquire("probe", provider="first"))
+            await asyncio.sleep(0)
+            gate.release("probe")  # 唤醒 first（尚未恢复）
+            late = asyncio.ensure_future(gate.acquire("probe", provider="late"))
+            await asyncio.sleep(0)
+            await asyncio.wait_for(first, 1.0)
+            order.append("first")
+            assert gate.inflight("probe") == 1 and not late.done()  # late 排队而非抢槽
+            gate.release("probe")
+            await asyncio.wait_for(late, 1.0)
+            order.append("late")
+            gate.release("probe")
+
+        asyncio.run(run())
+        assert order == ["first", "late"]
+
+    def test_queue_timeout_and_cancellation_leave_no_placeholder(self) -> None:
+        """排队超时 / 取消的 waiter 不遗留占位：槽位与队列干净，后续请求立即取得槽。"""
+        gate = USRequestGate(min_interval=0.0, max_inflight=1, max_queue_wait=0.05)
+
+        async def run() -> None:
+            await gate.acquire("probe", provider="holder")
+            timed_out = [asyncio.ensure_future(gate.acquire("probe", provider="t")) for _ in range(2)]
+            cancelled = asyncio.ensure_future(gate.acquire("probe", provider="c"))
+            await asyncio.sleep(0)
+            cancelled.cancel()  # 排队中取消（在超时之前）
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            assert gate.inflight("probe") == 1  # 取消不偷 slot
+            outcomes = await asyncio.gather(*timed_out, return_exceptions=True)
+            assert all(isinstance(o, ProviderError) and "queue wait exceeded" in str(o) for o in outcomes)
+            gate.release("probe")
+            state = gate._endpoints["probe"]  # type: ignore[attr-defined]
+            assert gate.inflight("probe") == 0 and not state.waiters
+            await asyncio.wait_for(gate.acquire("probe", provider="fresh"), 0.5)  # 立即可得
+            gate.release("probe")
+            assert gate.inflight("probe") == 0
+
+        asyncio.run(run())
+        asyncio.run(run())

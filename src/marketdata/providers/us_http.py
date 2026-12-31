@@ -12,8 +12,8 @@
 - 使用单调时钟与 ``try/finally`` 释放 slot，取消向上传播；测试可注入
   clock/sleep，避免真实 sleep。等待队列用按需创建的 Future 而不是
   asyncio.Lock/Semaphore，使同一个 gate 可跨多个事件循环复用。一次
-  acquire 的全部等待共用一个绝对 deadline；被唤醒却取消的 waiter 把空槽
-  转交给下一项。
+  acquire 的全部等待共用一个绝对 deadline；新请求排在队尾不抢空槽，
+  被唤醒的队首直接承接空槽，被唤醒却取消的 waiter 把空槽转交给下一项。
 - 取得槽后整次网络请求再包一层 ``timeout`` 总时限（排队预算单独计算），
   持续滴答的慢响应不会无限占用槽位；到期按可重试超时处理并释放槽。
 
@@ -185,15 +185,18 @@ class USRequestGate:
     async def acquire(self, endpoint: str, *, provider: str) -> None:
         """取得一次请求许可；冷却中/排队超时抛本地限流 ``ProviderError``。
 
-        整个等待过程（首次排队、被唤醒后竞争失败再排队）共用一个绝对
-        deadline；被唤醒的 waiter 若在拿到槽前被取消，把空槽转交给下一项，
-        不会出现 ``inflight=0`` 而后续 waiter 仍排队到超时的情况。
+        队列秩序：新请求在任何排队者之后入队，不抢空槽；被 ``_wake_next``
+        唤醒的队首在有槽时直接承接该槽（即使后面还有排队者），否则以同一
+        绝对 deadline 重新排队。整个等待过程共用一个 deadline；被唤醒的
+        waiter 若在拿到槽前被取消，把空槽转交给下一项，不会出现
+        ``inflight=0`` 而后续 waiter 仍排队到超时的情况。
         """
         state = self._state(endpoint)
         self._check_cooldown(endpoint, state, provider)
 
+        granted = not state.waiters and state.inflight < self._max_inflight
         deadline: float | None = None
-        while state.waiters or state.inflight >= self._max_inflight:
+        while not granted:
             if deadline is None:
                 deadline = self._clock() + self._max_queue_wait
             loop = asyncio.get_running_loop()
@@ -223,7 +226,9 @@ class USRequestGate:
             except ProviderError:
                 self._wake_next(state)
                 raise
-            # 竞争失败（slot 已被后来者占走）时以同一 deadline 重新排队
+            # 被唤醒的队首承接空槽；竞争失败（恢复前槽已被占走）则以同一
+            # deadline 重新排队。检查与计数之间没有 await，不会超发
+            granted = state.inflight < self._max_inflight
 
         state.inflight += 1
         try:

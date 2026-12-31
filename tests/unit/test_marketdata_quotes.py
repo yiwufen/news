@@ -852,3 +852,46 @@ class TestPrimaryBadPacketSwitchesToBackup:
         outcome = asyncio.run(svc.get_quotes(["NVDA"]))
         assert outcome.quotes[0]["source"] == "tencent"
         assert svc._us_breakers["buggy"].is_open() is False  # 单次失败不熔断，但已计入
+
+    def test_numeric_overflow_row_backup_fills_only_gap_and_spy_survives_backup_outage(
+        self, us_store: MarketStore, tmp_path: Path
+    ) -> None:
+        """盲审复核 P1-2：东财单行数值溢出只影响该标的；同批正常标的保留主源，备源只收缺项。"""
+        open_ulist = json.loads((_FIXTURES / "eastmoney_us_ulist_open.json").read_text(encoding="utf-8"))
+        row = next(r for r in open_ulist["data"]["diff"] if r["f12"] == "NVDA")
+        row["f2"] = 10 ** 400
+        eastmoney, tencent, _, seen_b = _real_us_providers([httpx.Response(200, json=open_ulist)])
+        outcome = asyncio.run(self._service(us_store, eastmoney, tencent).get_quotes(["NVDA", "SPY"]))
+        assert [(q["secid"], q["source"]) for q in outcome.quotes] == [("105.NVDA", "tencent"), ("107.SPY", "eastmoney")]
+        assert [str(r.url).rsplit("/q=", 1)[1] for r in seen_b] == ["usNVDA"]  # 备源只收缺项
+        assert outcome.quotes[1]["price"] == pytest.approx(721.92)
+        # 备源也挂（503）：东财已返回的合法 SPY 不能丢，NVDA 单独标记不可用
+        offline_store = MarketStore(tmp_path / "offline.db")
+        offline_store.insert_missing_instruments(DEFAULT_US_INSTRUMENTS)
+        online = [False]
+
+        seen_b2: list[httpx.Request] = []
+
+        def backup_503(request: httpx.Request) -> httpx.Response:
+            seen_b2.append(request)
+            return httpx.Response(200, content=body, headers={"content-type": "text/html; charset=GBK"}) if online[0] else httpx.Response(503)
+
+        body = (_FIXTURES / "tencent_us_quote_open.txt").read_bytes()
+        eastmoney2 = EastMoneyProvider(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=open_ulist)),
+            gate=USRequestGate(min_interval=0.0),
+        )
+        tencent2 = TencentProvider(transport=httpx.MockTransport(backup_503), gate=USRequestGate(min_interval=0.0))
+        svc2 = QuoteService(
+            offline_store, [], MarketDataSettings(quote_ttl_open=0.0, quote_ttl_closed=0.0, retries_per_source=0),
+            us_providers=[eastmoney2, tencent2],
+        )
+        outcome2 = asyncio.run(svc2.get_quotes(["NVDA", "SPY"]))
+        assert [(q["secid"], q["source"]) for q in outcome2.quotes] == [("107.SPY", "eastmoney")]
+        assert [u["symbol"] for u in outcome2.unresolved] == ["NVDA"]
+        assert [str(r.url).rsplit("/q=", 1)[1] for r in seen_b2] == ["usNVDA"]  # 即使备源挂了也只请求缺项
+        assert svc2._us_breakers["tencent"].is_open() is False  # 单次 503 不熔断
+        # 备源恢复：同一服务再查，NVDA 由腾讯补齐（东财仍只给 SPY）
+        online[0] = True
+        outcome3 = asyncio.run(svc2.get_quotes(["NVDA", "SPY"]))
+        assert sorted((q["secid"], q["source"]) for q in outcome3.quotes) == [("105.NVDA", "tencent"), ("107.SPY", "eastmoney")]

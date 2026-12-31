@@ -503,9 +503,9 @@ class InstrumentResolver:
         local = await asyncio.to_thread(_local_lookup, self._store, query)
         match pq.kind:
             case QueryKind.US_SECID:
-                return await self._resolve_us_secid(ctx, pq, local)
+                return await self._resolve_us_secid(ctx, pq, local, for_search)
             case QueryKind.US_SUFFIX:
-                return await self._resolve_us_suffix(ctx, pq, local)
+                return await self._resolve_us_suffix(ctx, pq, local, for_search)
             case QueryKind.US_COMPACT:
                 return await self._resolve_us_compact(ctx, pq, local, for_search)
             case QueryKind.BARE_CODE:
@@ -524,14 +524,20 @@ class InstrumentResolver:
         return [r for r in results if is_us_secid(r.secid) and r.symbol == symbol]
 
     async def _settle_exact_us(
-        self, exact: list[Instrument]
+        self, exact: list[Instrument], *, cache: bool = True
     ) -> InstrumentLookup:
-        """精确 US 候选：唯一则回写并解析；多于一个（同 ticker 多市场）返回歧义。"""
+        """精确 US 候选：唯一则回写并解析；多于一个（同 ticker 多市场）返回歧义。
+
+        ``cache=False``（搜索路径）不回写：重复搜索保持与首次相同的候选展示，
+        之后的 quote/history 解析再在线确认一次并回写。
+        """
         if len(exact) == 1:
-            await self._cache_online(exact[0])
+            if cache:
+                await self._cache_online(exact[0])
             return InstrumentLookup([exact[0]], used_online=True)
         if exact:
-            await asyncio.gather(*(self._cache_online(i) for i in exact))
+            if cache:
+                await asyncio.gather(*(self._cache_online(i) for i in exact))
             return InstrumentLookup(exact, used_online=True, force_ambiguous=True)
         return InstrumentLookup([], used_online=True)
 
@@ -546,7 +552,7 @@ class InstrumentResolver:
         )
 
     async def _resolve_us_secid(
-        self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument]
+        self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument], for_search: bool = False
     ) -> InstrumentLookup:
         secid = pq.us_secid or ""
         if local:
@@ -556,12 +562,13 @@ class InstrumentResolver:
             return _failed_lookup(NOTE_US_UNVERIFIED)
         exact = [r for r in results if r.secid == secid]
         if exact:
-            await self._cache_online(exact[0])
+            if not for_search:  # 搜索不回写：重复搜索展示一致
+                await self._cache_online(exact[0])
             return InstrumentLookup([exact[0]], used_online=True)
         return InstrumentLookup([], used_online=True)
 
     async def _resolve_us_suffix(
-        self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument]
+        self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument], for_search: bool = False
     ) -> InstrumentLookup:
         symbol = pq.symbol or ""
         if local:
@@ -569,7 +576,7 @@ class InstrumentResolver:
         results = await ctx.suggest(display_to_request_code(symbol) or symbol)
         if results is None:
             return _failed_lookup(NOTE_US_UNVERIFIED)
-        lookup = await self._settle_exact_us(self._exact_us(results, symbol))
+        lookup = await self._settle_exact_us(self._exact_us(results, symbol), cache=not for_search)
         if lookup.candidates:
             return lookup
         return InstrumentLookup([], used_online=True)
@@ -594,7 +601,7 @@ class InstrumentResolver:
         results = await ctx.suggest(display_to_request_code(full) or full)
         online_failed = results is None
         lookup = (
-            await self._settle_exact_us(self._exact_us(results or [], full))
+            await self._settle_exact_us(self._exact_us(results or [], full), cache=not for_search)
             if not online_failed
             else InstrumentLookup([], used_online=True)
         )
@@ -608,7 +615,7 @@ class InstrumentResolver:
                 return InstrumentLookup(local_stripped, used_online=True)
             results2 = await ctx.suggest(display_to_request_code(stripped) or stripped)
             if results2 is not None:
-                lookup2 = await self._settle_exact_us(self._exact_us(results2, stripped))
+                lookup2 = await self._settle_exact_us(self._exact_us(results2, stripped), cache=not for_search)
                 if lookup2.candidates:
                     return lookup2
             else:
@@ -673,11 +680,11 @@ class InstrumentResolver:
             self._negative.set(symbol)
             return InstrumentLookup(local, used_online=True)
 
-        # 本地空查询：在线精确 US 优先
+        # 本地空查询：在线精确 US 优先（搜索路径不回写，重复搜索展示一致）
         results = await ctx.suggest(display_to_request_code(symbol) or symbol)
         if results is None:
             return _failed_lookup(NOTE_US_UNVERIFIED if for_search else None)
-        lookup = await self._settle_exact_us(self._exact_us(results, symbol))
+        lookup = await self._settle_exact_us(self._exact_us(results, symbol), cache=not for_search)
         if lookup.candidates:
             if for_search:
                 # 搜索是候选展示：精确 US 在前，旧域非 US 候选按上游顺序跟在后
@@ -696,23 +703,27 @@ class InstrumentResolver:
             return InstrumentLookup(
                 [], used_online=True, note=NOTE_USE_DOT_US if for_search else None
             )
-        non_us = [r for r in results if not is_us_secid(r.secid)]
+        non_us = _dedup([r for r in results if not is_us_secid(r.secid)])
+        same_prefix = self._same_prefix(
+            [r for r in results if is_us_secid(r.secid)], symbol
+        )
+        if for_search:
+            # 搜索是候选展示（旧契约）：上游顺序去重展示全部非 US 候选，不精确择一、
+            # 不回写；无精确 US ticker 时同前缀 US 候选跟在后供消歧
+            candidates = non_us + [r for r in same_prefix if r.secid not in {c.secid for c in non_us}]
+            if not candidates:
+                return InstrumentLookup([], used_online=True, note=NOTE_USE_DOT_US)
+            return InstrumentLookup(
+                candidates, used_online=True,
+                note=NOTE_FUZZY_ONLINE if same_prefix else None,
+                force_ambiguous=len(candidates) > 1,
+            )
         picked = pick_suggest_result(pq.raw, non_us)
         if isinstance(picked, Instrument):
             await self._cache_online(picked)
             return InstrumentLookup([picked], used_online=True)
         # 无精确 US，也无精确非 US：历史非 US suggest 规则（全部候选 → 歧义）
         legacy_candidates = list(picked) if isinstance(picked, list) else []
-        same_prefix = self._same_prefix(
-            [r for r in results if is_us_secid(r.secid)], symbol
-        )
-        if for_search:
-            candidates = legacy_candidates + [r for r in same_prefix if r.secid not in {c.secid for c in legacy_candidates}]
-            if not candidates:
-                return InstrumentLookup([], used_online=True, note=NOTE_USE_DOT_US)
-            return InstrumentLookup(
-                candidates, used_online=True, note=NOTE_FUZZY_ONLINE, force_ambiguous=True
-            )
         # quote/history：模糊 US 候选只作歧义候选，绝不当作唯一匹配
         if legacy_candidates:
             return InstrumentLookup(legacy_candidates, used_online=True, force_ambiguous=True)
@@ -723,23 +734,27 @@ class InstrumentResolver:
     async def _resolve_name(
         self, ctx: _CallContext, pq: ParsedQuery, local: list[Instrument], for_search: bool
     ) -> InstrumentLookup:
-        """名称查询：quote/history 精确优先；搜索按上游顺序展示全部在线候选（旧契约）。"""
+        """名称查询：quote/history 精确优先；搜索按上游顺序展示全部在线候选（旧契约）。
+
+        搜索路径不精确择一、不回写：重复搜索与首次展示一致（与基线一致），
+        本地未命中时每次都询问上游。
+        """
         if local:
             return InstrumentLookup(local)
         results = await ctx.suggest(pq.raw)
         if results is None:
             return _failed_lookup()
+        if for_search:
+            # 搜索是候选展示：不因唯一名称精确命中而折叠掉其余相关候选
+            return InstrumentLookup(
+                _dedup(results), used_online=True, force_ambiguous=len(results) > 1
+            )
         picked = pick_suggest_result(pq.raw, results)  # 允许在线精确美股名
         if isinstance(picked, Instrument):
             await self._cache_online(picked)
-            if for_search:
-                # 搜索是候选展示：不因唯一名称精确命中而折叠掉其余相关候选
-                return InstrumentLookup(_dedup(results), used_online=True)
             return InstrumentLookup([picked], used_online=True)
         if isinstance(picked, list):
             return InstrumentLookup(picked, used_online=True, force_ambiguous=True)
-        if for_search and results:
-            return InstrumentLookup(_dedup(results), used_online=True, force_ambiguous=True)
         return InstrumentLookup([], used_online=True)
 
     async def _resolve_legacy(
@@ -747,8 +762,9 @@ class InstrumentResolver:
     ) -> InstrumentLookup:
         """数字 / 旧显式 secid / 旧后缀：在线路由禁止拾取美股。
 
-        quote/history 用旧挑选规则（代码精确唯一即可解析）；搜索按上游顺序
-        展示全部非 US 候选（与基线 ``search_stocks`` 的去重列表一致）。
+        quote/history 用旧挑选规则（代码精确唯一即可解析）；搜索与基线
+        ``search_stocks`` 一致：上游顺序去重展示全部非 US 候选（含同码多项
+        与相关项），不精确择一、不回写。
         """
         if local:
             return InstrumentLookup(local)
@@ -756,11 +772,13 @@ class InstrumentResolver:
         if results is None:
             return _failed_lookup()
         non_us = _dedup([r for r in results if not is_us_secid(r.secid)])
+        if for_search:
+            return InstrumentLookup(
+                non_us, used_online=True, force_ambiguous=len(non_us) > 1
+            )
         picked = pick_suggest_result(pq.raw, non_us)
         if isinstance(picked, Instrument):
             await self._cache_online(picked)
-            if for_search:
-                return InstrumentLookup(non_us, used_online=True)
             return InstrumentLookup([picked], used_online=True)
         if isinstance(picked, list):
             return InstrumentLookup(picked, used_online=True, force_ambiguous=True)
