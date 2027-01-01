@@ -41,6 +41,22 @@ from src.schemas.query import IntentType, make_query
 _DEFAULT_THREAD_LIMIT = 19
 
 
+def _finite_jsonable(value: Any) -> Any:
+    """递归把非有限浮点（inf/nan）换成 None。
+
+    Python ``json.dumps`` 默认把它们写成 ``Infinity``/``NaN``，不是合法 JSON，
+    严格解析的调用方会整批读取失败；结构化输出侧已被置为 null，这里让
+    文本 JSON 与之一致。行情源层已按行隔离越界数值，本函数是输出边界的兜底。
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _finite_jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_jsonable(v) for v in value]
+    return value
+
+
 async def _send_json_response(
     send,
     status: int,
@@ -206,16 +222,21 @@ def create_server(
     mcp = FastMCP(
         name="knowledge-cli",
         instructions=(
-            "金融知识检索服务，主要覆盖中国A股和港股市场。\n"
+            "金融知识检索服务，覆盖中国A股、港股市场与美股（热门正股及主要 ETF）。\n"
             "\n"
             "提供两层检索工作流：\n"
             "1. search_knowledge：检索实体、事件和关系。返回知识单元、实体画像、事件聚类和图谱概览。\n"
             "2. expand_graph_detail：展开图谱聚类的完整节点/边/路径详情。需要 search_knowledge 返回的 cluster_id。\n"
             "\n"
             "行情数据工具（独立于知识库，直接查上游行情源）：\n"
-            "3. search_stocks：按代码/中文名/拼音搜股票与指数，获取标准代码（消歧入口）。\n"
-            "4. get_stock_quotes：批量查实时或最近收盘价（A股、港股、常用指数）。\n"
+            "3. search_stocks：按代码/中文名/拼音搜股票、指数与美股/ETF，获取标准代码（消歧入口）。\n"
+            "4. get_stock_quotes：批量查实时或最近收盘价（A股、港股、常用指数、美股正股与主要 ETF）。\n"
             "5. get_stock_history：查历史日K（默认前复权，含当日盘中未收盘数据）。\n"
+            "\n"
+            "美股标识：东财市场码 105=NASDAQ、106=NYSE、107=AMEX/NYSE Arca；secid 形如 '105.NVDA'，"
+            "股类代码写作 '106.BRK_B'（别名 BRK.B / BRK-B 均可）。美股行情为 USD、volume 为股、"
+            "amount 为美元；交易日按美东时间（America/New_York）判断，常规时段 09:30–16:00 ET。"
+            "公开行情时刻以 market_time 为准（带 -04:00/-05:00 偏移）。\n"
             "\n"
             "典型工作流：先调用 search_knowledge，从返回的 graph_data.clusters_overview 中提取感兴趣的 "
             "cluster_id，再调用 expand_graph_detail 获取完整图谱结构。\n"
@@ -623,28 +644,38 @@ def create_server(
         query: str,
         limit: int = 10,
     ) -> dict[str, Any]:
-        """搜索股票与指数：代码、中文名、拼音缩写均可，返回标准候选列表。
+        """搜索股票、指数与美股/ETF：代码、中文名、拼音缩写均可，返回标准候选列表。
 
         何时调用 / 意图选择指南：
-        - 只知道公司名（如 '贵州茅台'），需要标准代码再查行情 → 先调本工具
+        - 只知道公司名（如 '贵州茅台'、'英伟达'），需要标准代码再查行情 → 先调本工具
         - get_stock_quotes / get_stock_history 返回 ambiguous 或 not_found 时，
           用本工具查看候选并消歧
         - 支持形式：6位A股代码（'600519'）、5位港股代码（'00700'）、中文名
-          （精确或包含）、拼音缩写（'GZMT'）、带市场标识（'600519.SH'/'sh600519'）
+          （精确或包含）、拼音缩写（'GZMT'）、带市场标识（'600519.SH'/'sh600519'）；
+          美股 ticker（'NVDA'、'BRK.B'，大小写不敏感）、'CODE.US'（'nvda.us'）、
+          市场码 secid（'105.NVDA'、'106.BRK_B'）；'USNVDA/USTSLA/USSPY/USQQQ/
+          USTLT/USBRK.B' 为离线快捷拼写
 
         输出结构：
         - candidates: 候选列表，每项含 secid（标准标识，形如 '1.600519'/
-          '116.00700'）、symbol、name、market（1=沪 0=深 116=港）、asset_type
-        - note: 仅当本地主数据未命中、结果来自在线搜索时出现
+          '116.00700'/'105.NVDA'）、symbol、name、market（1=沪 0=深 116=港
+          105=NASDAQ 106=NYSE 107=AMEX/NYSE Arca）、asset_type（stock/index/etf）
+        - note: 仅当本地主数据未命中、结果来自在线搜索，或在线结果无精确
+          ticker（模糊候选仅供继续消歧）时出现
 
         限制：
-        - 覆盖A股、港股正股与常用指数（上证、深成、创业板、恒指、恒生科技），
-          不含美股、ETF、权证
-        - 单个代码可能对应多个标的（如 '000001' = 平安银行 + 上证指数），
-        此时返回全部候选，不会自动选择
+        - 覆盖A股、港股正股、常用指数（上证、深成、创业板、恒指、恒生科技）、
+          美股热门正股/ADR（本地种子 50 只）与核心 ETF（20 只）；其余美股靠在线
+          精确搜索并回写缓存；不含权证、OTC 粉单，A股/港股 ETF 暂无新增支持
+        - 单个代码可能对应多个标的（如 '000001' = 平安银行 + 上证指数；
+          'JD' = 京东 + A股拼音候选），此时返回全部候选，不会自动选择
+        - 美股市场码精确绑定：'106.TLT' 不会退回 '105.TLT'；真实以 US 开头的
+          ticker（如 'USO'）按完整代码精确匹配
+        - 裸字母若只命中本地拼音（如 'GZMT'），会在线补查是否存在精确同名 US
+          ticker；离线（在线不可用）时 US 部分未验证，用 'CODE.US' 可强制美股
 
         Args:
-            query: 搜索词，代码/中文名/拼音缩写/带市场标识的代码均可。
+            query: 搜索词，代码/中文名/拼音缩写/带市场标识的代码/美股 ticker 均可。
             limit: 返回候选数量上限，1-50，默认 10。
         """
         from src.marketdata import get_service
@@ -668,7 +699,7 @@ def create_server(
     async def get_stock_quotes(
         symbols: list[str],
     ) -> dict[str, Any]:
-        """批量查询股票/指数的实时行情（A股、港股、常用指数）。
+        """批量查询股票/指数/美股的实时行情（A股、港股、常用指数、美股正股与主要 ETF）。
 
         何时调用：
         - 用户问某股票现价、涨跌幅、当日高低开收 → 直接调用本工具
@@ -677,24 +708,34 @@ def create_server(
         输出结构：
         - quotes: 行情列表（按输入顺序），每项含 price、change、change_pct、
           open、high、low、pre_close、volume、amount、market_time（交易所
-          行情时间）、source、stale（是否来自本地旧快照）、as_of（仅 stale 时）
+          行情时间；美股为带 -04:00/-05:00 偏移的美东时间）、source、
+          stale（是否来自本地旧快照）、as_of（仅 stale 时）、currency
+          （仅美股：'USD'；A股/港股不输出该键）
         - unresolved: 无法解析或上游无数据的 symbol，含 reason
-          （ambiguous=歧义/not_found=未找到/no_data=上游无行情）与 candidates
+          （ambiguous=歧义/not_found=未找到/no_data=上游无行情/
+          sources_unavailable=仅该市场域的上游全部不可用且无快照，杂合请求中
+          另一市场域的结果仍正常返回）与 candidates
         - degraded: true 表示至少一条来自旧快照（上游全挂时的显式降级，
           注意 as_of 时间）
 
         非交易时段返回最近收盘快照（看 market_time 判断新鲜度）。
-        volume 单位：A股为手、港股为股；amount 为成交额（元/港元）。
+        volume 单位：A股为手、港股为股、美股为股；amount 为成交额
+        （元/港元/美元）。美股价格与成交额均为 USD，公开行情时刻以
+        market_time 为准；主源（东方财富）不可用时自动切备源（腾讯），
+        source 字段标明实际来源。
 
         限制：
         - 单次最多 50 个 symbol
-        - 名称歧义（如 '000001'）不会自动选择，进 unresolved，需先消歧
+        - 名称歧义（如 '000001'、'JD' = 京东 vs A股拼音候选）不会自动选择，
+          进 unresolved，需先消歧；美股请用 secid（'105.NVDA'）或 'CODE.US'
         - 数据源为公开行情接口，实时性约秒级；上游全挂时返回带 stale 标记
           的本地快照，绝不静默冒充新数据
+        - 美股市场码精确绑定：'106.TLT'（错误市场）不会退回 '105.TLT'
 
         Args:
-            symbols: 证券列表，每项可为代码（'600519'）、中文名（'贵州茅台'）
-                或 search_stocks 返回的 secid。上限 50 个。
+            symbols: 证券列表，每项可为代码（'600519'）、中文名（'贵州茅台'）、
+                美股 ticker（'NVDA'、'BRK.B'）或 search_stocks 返回的 secid。
+                上限 50 个。
         """
         from src.marketdata import AllSourcesUnavailable, get_service
 
@@ -732,7 +773,7 @@ def create_server(
             result["degraded_note"] = (
                 "部分或全部行情来自本地旧快照（见各条 as_of），上游行情源当前不可用"
             )
-        return result
+        return _finite_jsonable(result)
 
     @mcp.tool()
     async def get_stock_history(
@@ -742,7 +783,7 @@ def create_server(
         adjust: str = "qfq",
         limit: int = 500,
     ) -> dict[str, Any]:
-        """查询股票/指数的历史日K线（默认前复权）。
+        """查询股票/指数/美股的历史日K线（默认前复权）。
 
         何时调用：
         - 用户要看某段时间的股价走势、区间涨跌幅、历史高低点 → 调用本工具
@@ -751,7 +792,7 @@ def create_server(
         输出结构：
         - secid、adjust、count、first_date、last_date
         - bars: 日K数组（升序），每项含 date、open、high、low、close、
-          volume（A股:手/港股:股）、amount
+          volume（A股:手/港股:股/美股:股）、amount（元/港元/美元）
 
         限制：
         - 一次最多返回 limit 根（默认 500，约两年日线），超出时返回最近的
@@ -759,14 +800,22 @@ def create_server(
         - 复权仅支持前复权（qfq）；前复权价格在分红除权后会整段调整，
           已自动检测并重建缓存
         - 含当日未收盘的实时K线（盘中调用时当日 close 为最新价）
-        - 覆盖范围同 get_stock_quotes（A股、港股、常用指数）
+        - 覆盖范围同 get_stock_quotes（A股、港股、常用指数、美股正股与主要 ETF）
         - 上游日K源全挂时：本地有缓存则返回并带 degraded=true/
           degraded_note（可能过期）；无缓存返回 error。备源（腾讯）无
           成交额字段，其覆盖日期的 amount 为 0
+        - 美股日期按美东时间（America/New_York）裁剪：北京时间清晨查询时
+          "今天"仍是美东前一交易日；常规时段 09:30–16:00 ET，收盘后约
+          16:05 ET 定稿当日 bar，之后同日不再反复拉取；周末/盘前不会合成
+          不存在的 bar（无节假日日历，节假日只会促成限频后的额外查询）
+        - 美股冷启动若主源不可用只能拿到备源（腾讯）有界序列（约 800 根），
+          请求更早区间时带 degraded+degraded_note+warning，主源恢复后自动
+          补齐；区间完全无覆盖时返回结构化 error 而不是 count=0
 
         Args:
-            symbol: 代码/中文名/secid，同 get_stock_quotes。歧义时报错并
-                返回 candidates，请先调 search_stocks 消歧。
+            symbol: 代码/中文名/secid/美股 ticker，同 get_stock_quotes。歧义时
+                报错并返回 candidates，请先调 search_stocks 消歧（美股用
+                secid 如 '105.NVDA' 或 'CODE.US' 可精确指定）。
             start_date: 起始日期（ISO，如 '2026-01-01'），可省略。
             end_date: 结束日期（ISO），可省略，默认至今。
             adjust: 复权方式，当前仅支持 'qfq'（前复权）。
@@ -824,6 +873,6 @@ def create_server(
             }
         if isinstance(res, dict) and res.get("degraded"):
             mark_degraded(True)
-        return res
+        return _finite_jsonable(res)
 
     return mcp

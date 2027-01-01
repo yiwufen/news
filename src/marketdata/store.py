@@ -2,17 +2,26 @@
 
 独立于知识库的 ``data/market.db``：缓存性质、可丢弃重建。WAL 模式 +
 短连接（每次操作新开连接，用完显式关闭），避免多线程共享连接的锁问题。
+
+美股扩展（news#37）不新增表、不改 schema：US 日 K 元数据落在既有
+``meta`` 表（``history_us:{secid}``），US 快照币种按 secid 市场在读取时
+追加，美股种子经 ``insert_missing_instruments`` 单事务 ``INSERT OR IGNORE``。
 """
 
 from __future__ import annotations
 
+import json
+import logging
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from src.marketdata.models import Instrument, KlineBar, Quote
+from src.marketdata.models import Instrument, KlineBar, Quote, USHistoryState
+from src.marketdata.symbols import US_DOLLAR, is_us_secid
+
+logger = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -58,6 +67,11 @@ CREATE TABLE IF NOT EXISTS kline_daily (
 """
 
 UNIVERSE_SYNC_KEY = "universe_synced_at"
+US_HISTORY_STATE_PREFIX = "history_us:"
+
+
+def us_history_state_key(secid: str) -> str:
+    return f"{US_HISTORY_STATE_PREFIX}{secid}"
 
 
 def _now_iso() -> str:
@@ -144,6 +158,35 @@ class MarketStore:
             )
         return len(items)
 
+    def insert_missing_instruments(self, items: Sequence[Instrument]) -> int:
+        """单事务 ``INSERT OR IGNORE`` 补齐缺失主数据（美股种子冷启动）。
+
+        禁止逐行 upsert 覆盖已有 suggest 回写记录；返回新插入行数。
+        任何现有/新建 DB 都可立即离线搜索种子，表结构不变。
+        """
+        if not items:
+            return 0
+        now = _now_iso()
+        with self._conn() as conn:
+            cur = conn.executemany(
+                "INSERT OR IGNORE INTO instruments"
+                " (secid, symbol, market, name, pinyin, asset_type, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        i.secid,
+                        i.symbol,
+                        i.market,
+                        i.name,
+                        i.pinyin,
+                        i.asset_type,
+                        now,
+                    )
+                    for i in items
+                ],
+            )
+            return cur.rowcount
+
     def upsert_instrument(self, item: Instrument) -> None:
         """suggest 兜底命中后回写，让下次解析走本地。"""
         with self._conn() as conn:
@@ -180,29 +223,47 @@ class MarketStore:
             ).fetchall()
         return [_row_to_instrument(r) for r in rows]
 
-    def find_by_name(self, name: str) -> list[Instrument]:
-        """精确名 + 包含名两段检索，精确命中优先。"""
+    def find_by_name(
+        self, name: str, *, us_only: bool | None = None
+    ) -> list[Instrument]:
+        """精确名 + 包含名两段检索，精确命中优先。
+
+        ``us_only`` 将市场过滤同时作用于 exact 与包含两个 SQL 分支：
+        ``None`` 维持原公共行为；``True`` 只查 105/106/107；``False`` 排除之。
+        """
+        market_clause = ""
+        params: tuple[object, ...]
+        if us_only is True:
+            market_clause = " AND market IN (105, 106, 107)"
+        elif us_only is False:
+            market_clause = " AND market NOT IN (105, 106, 107)"
         with self._conn() as conn:
             exact = conn.execute(
                 "SELECT secid, symbol, market, name, pinyin, asset_type"
-                " FROM instruments WHERE name = ? ORDER BY asset_type, secid",
+                f" FROM instruments WHERE name = ?{market_clause}"
+                " ORDER BY asset_type, secid",
                 (name,),
             ).fetchall()
             if exact:
                 return [_row_to_instrument(r) for r in exact]
+            params = (f"%{name}%", 20)
             like = conn.execute(
                 "SELECT secid, symbol, market, name, pinyin, asset_type"
-                " FROM instruments WHERE name LIKE ?"
+                f" FROM instruments WHERE name LIKE ?{market_clause}"
                 " ORDER BY LENGTH(name), asset_type, secid LIMIT ?",
-                (f"%{name}%", 20),
+                params,
             ).fetchall()
         return [_row_to_instrument(r) for r in like]
 
-    def find_by_pinyin_prefix(self, prefix: str) -> list[Instrument]:
+    def find_by_pinyin_prefix(
+        self, prefix: str, *, exclude_us: bool = False
+    ) -> list[Instrument]:
+        """拼音前缀检索；``exclude_us`` 在 LIMIT 之前排除美股行（resolver 恒开）。"""
+        exclude_clause = " AND market NOT IN (105, 106, 107)" if exclude_us else ""
         with self._conn() as conn:
             rows = conn.execute(
                 "SELECT secid, symbol, market, name, pinyin, asset_type"
-                " FROM instruments WHERE pinyin LIKE ?"
+                f" FROM instruments WHERE pinyin LIKE ?{exclude_clause}"
                 " ORDER BY asset_type, secid LIMIT 20",
                 (f"{prefix}%",),
             ).fetchall()
@@ -281,7 +342,7 @@ class MarketStore:
             ).fetchall()
         result: dict[str, dict[str, object]] = {}
         for r in rows:
-            result[r[0]] = {
+            row: dict[str, object] = {
                 "secid": r[0],
                 "symbol": r[1],
                 "name": r[2],
@@ -300,13 +361,35 @@ class MarketStore:
                 "stale": True,  # 快照表读出的一律视为可能过期
                 "as_of": r[12],  # 数据时间（交易所行情时间）
             }
+            # 快照策略按 secid 市场确定币种：US 行追加 USD，无 schema 迁移；
+            # 原始 market_time / fetched_at / as_of 原样保持
+            if is_us_secid(r[0]):
+                row["currency"] = US_DOLLAR
+            result[r[0]] = row
         return result
 
     # ------------------------------------------------------------------
     # kline_daily
     # ------------------------------------------------------------------
 
-    def insert_klines(self, bars: list[KlineBar]) -> int:
+    @staticmethod
+    def _write_us_state(
+        conn: sqlite3.Connection, bars: Sequence[KlineBar], us_state: USHistoryState | None
+    ) -> None:
+        """在同一事务内，按 bars 的同一 secid 写入 US 历史元数据（旧调用不写）。"""
+        if us_state is None or not bars:
+            return
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            (us_history_state_key(bars[0].secid), us_state.to_json()),
+        )
+
+    def insert_klines(
+        self,
+        bars: list[KlineBar],
+        *,
+        us_state: USHistoryState | None = None,
+    ) -> int:
         """只插入本地缺失的日期（主键冲突忽略），返回新插入行数。"""
         if not bars:
             return 0
@@ -329,9 +412,15 @@ class MarketStore:
                     for b in bars
                 ],
             )
+            self._write_us_state(conn, bars, us_state)
             return cur.rowcount
 
-    def upsert_klines(self, bars: list[KlineBar]) -> None:
+    def upsert_klines(
+        self,
+        bars: list[KlineBar],
+        *,
+        us_state: USHistoryState | None = None,
+    ) -> None:
         """按日期覆盖写（INSERT OR REPLACE）。
 
         增量合并用：盘中/收盘后当日 close 会随最新价变化，IGNORE 语义
@@ -358,6 +447,7 @@ class MarketStore:
                     for b in bars
                 ],
             )
+            self._write_us_state(conn, bars, us_state)
 
     def count_klines(self, secid: str) -> int:
         with self._conn() as conn:
@@ -366,8 +456,35 @@ class MarketStore:
             ).fetchone()
         return int(row[0]) if row else 0
 
-    def replace_klines(self, secid: str, bars: list[KlineBar]) -> None:
-        """除权重拉时整段替换该 secid 的日K。"""
+    def count_klines_range(
+        self, secid: str, start: str | None = None, end: str | None = None
+    ) -> int:
+        """区间内日K根数（US 备源有界序列判断是否需要主源补齐）。"""
+        clauses = ["secid = ?"]
+        params: list[object] = [secid]
+        if start:
+            clauses.append("trade_date >= ?")
+            params.append(start)
+        if end:
+            clauses.append("trade_date <= ?")
+            params.append(end)
+        where = " AND ".join(clauses)
+        with self._conn() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM kline_daily WHERE {where}", params
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def replace_klines(
+        self,
+        secid: str,
+        bars: list[KlineBar],
+        *,
+        us_state: USHistoryState | None = None,
+    ) -> None:
+        """除权重拉时整段替换该 secid 的日K（US 元数据同事务写入）。"""
+        if not bars:
+            return
         with self._conn() as conn:
             conn.execute("DELETE FROM kline_daily WHERE secid = ?", (secid,))
             conn.executemany(
@@ -388,6 +505,56 @@ class MarketStore:
                     for b in bars
                 ],
             )
+            self._write_us_state(conn, bars, us_state)
+
+    # ------------------------------------------------------------------
+    # US 历史元数据与区间
+    # ------------------------------------------------------------------
+
+    def get_us_history_state(self, secid: str) -> USHistoryState:
+        """读取 ``history_us:{secid}``；缺失/坏 JSON 用保守默认并记录日志。
+
+        保守默认 ``limited=True, finalized_through=None`` 让读过历史却没有
+        状态的旧库按“可能只有备源范围、最新一根未定稿”自动恢复。
+        """
+        raw = self.get_meta(us_history_state_key(secid))
+        if raw is None:
+            return USHistoryState(limited=True, finalized_through=None)
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("state is not an object")
+        except ValueError:
+            logger.warning(
+                "us history state for %s is corrupt; using conservative default",
+                secid,
+            )
+            return USHistoryState(limited=True, finalized_through=None)
+        return USHistoryState.from_json(raw)
+
+    def set_us_history_state(self, secid: str, state: USHistoryState) -> None:
+        """仅更新元数据（bars 不变时使用；与 bars 同写时走 insert/upsert/replace）。"""
+        self.set_meta(us_history_state_key(secid), state.to_json())
+
+    def kline_date_bounds(self, secid: str) -> tuple[str | None, str | None, int]:
+        """``(min_date, max_date, count)``；无数据为 ``(None, None, 0)``。"""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT MIN(trade_date), MAX(trade_date), COUNT(*)"
+                " FROM kline_daily WHERE secid = ?",
+                (secid,),
+            ).fetchone()
+        if not row:
+            return None, None, 0
+        return row[0], row[1], int(row[2])
+
+    def kline_dates(self, secid: str) -> set[str]:
+        """本地已有交易日集合（整段替换校验全覆盖时调用）。"""
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT trade_date FROM kline_daily WHERE secid = ?", (secid,)
+            ).fetchall()
+        return {r[0] for r in rows}
 
     def select_klines(
         self, secid: str, start: str | None = None, end: str | None = None

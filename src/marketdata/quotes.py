@@ -6,21 +6,38 @@
 - 相同 secid 盘中 TTL 10s、收盘后 10min 命中内存缓存直接返回；
 - 所有源失败时返回本地快照并显式标 ``stale``；无快照才抛
   :class:`AllSourcesUnavailable`（fail-fast，禁止静默降级）。
+
+美股（news#37 §3.1/§3.3）：合法 secid 市场扩为 0/1/100/116/105/106/107。
+QuoteService 在 lookup、内存 TTL 检查后按 secid 去重，把未命中分成原 A/H/指数
+批和 US 批；旧域继续原单批行为（``_fetch_with_failover``），US 批
+（``_fetch_us_quotes``）按输入顺序切片、单批最多 20、最多 3 批，一个批只把
+缺失项发给备源，两域与批失败互不丢行。US 熔断按 ``(domain, provider.name)``
+分桶（:class:`USCircuitBreaker`）：普通失败连续 3 次进入 60 秒冷却，冷却内跳过，
+期满每个 US 源桶只允许一个 in-flight 探针，成功关、失败重开；429 与本地限流
+不计入熔断（由 endpoint 冷却单独处理）。杂合请求一边失败仍交付另一边结果。
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence
 
+from src.marketdata.market_time import us_market_open
 from src.marketdata.models import Instrument, Quote
 from src.marketdata.providers.base import ProviderError
-from src.marketdata.universe import lookup_instruments
+from src.marketdata.symbols import is_us_market, is_us_secid
+from src.marketdata.universe import (
+    InstrumentResolver,
+    LEGACY_SECID_FORM,
+    lookup_instruments,  # noqa: F401  (re-export for existing callers)
+    pick_suggest_result,  # noqa: F401  (既有调用兼容)
+    suggest_query_for,  # noqa: F401  (既有调用兼容)
+)
 
 if TYPE_CHECKING:
     from src.marketdata.providers.base import QuoteProvider, SearchProvider
@@ -33,9 +50,12 @@ _CST = timezone(timedelta(hours=8))
 # 同源快速重试之间的间隔：对刚触发限流的源避免毫秒级连打
 RETRY_BACKOFF_SECONDS = 0.3
 
-# secid 形式输入（"116.00700"）：东财 suggest 不识别这种形式（实测返回
-# null），需取代码部分查询后再按 secid 精确过滤
-_SECID_RE = re.compile(r"^(?:0|1|100|116)\.([0-9A-Za-z]+)$")
+# 旧域 secid 形式输入（"116.00700"）：保留为非 US 分支；US 走共用规范化
+_SECID_RE = LEGACY_SECID_FORM
+
+# US 批切分：单批最多 20 个 secid，一次调用最多 3 批（MCP 上限 50 → 20/20/10）
+US_QUOTE_BATCH_SIZE = 20
+US_QUOTE_MAX_BATCHES = 3
 
 
 class AllSourcesUnavailable(Exception):
@@ -44,40 +64,6 @@ class AllSourcesUnavailable(Exception):
     def __init__(self, errors: list[str]) -> None:
         super().__init__("; ".join(errors) or "no provider attempted")
         self.errors = errors
-
-
-def suggest_query_for(query: str) -> str:
-    """suggest 实际查询词：secid 形式（如 ``116.00700``）取代码部分。"""
-    m = _SECID_RE.match(query)
-    return m.group(1) if m else query
-
-
-def pick_suggest_result(
-    query: str, results: list[Instrument]
-) -> Instrument | list[Instrument] | None:
-    """从 suggest 候选中挑选解析结果。
-
-    优先级：secid 精确（query 为 secid 形式时）> 名称精确 > 代码精确
-    > 全部候选（交上层判歧义）。空候选返回 None（上层按 not_found 处理）。
-    """
-    if not results:
-        return None
-    if _SECID_RE.match(query):
-        exact = [r for r in results if r.secid == query]
-        return exact[0] if len(exact) == 1 else results
-    exact_name = [r for r in results if r.name == query]
-    if len(exact_name) == 1:
-        return exact_name[0]
-    if exact_name:
-        return exact_name
-    # 纯代码查询（如 '00700'）会带出同数字串的 A股候选，代码精确的
-    # 候选通常唯一，可直接解析
-    exact_symbol = [r for r in results if r.symbol == query]
-    if len(exact_symbol) == 1:
-        return exact_symbol[0]
-    if exact_symbol:
-        return exact_symbol
-    return results
 
 
 @dataclass
@@ -90,7 +76,7 @@ class MarketDataSettings:
 
 
 class CircuitBreaker:
-    """连续失败计数熔断：达到阈值进入冷却，冷却期满半开恢复。"""
+    """连续失败计数熔断：达到阈值进入冷却，冷却期满半开恢复（A/H 旧域）。"""
 
     def __init__(self, threshold: int, cooldown: float) -> None:
         self._threshold = threshold
@@ -114,6 +100,80 @@ class CircuitBreaker:
             )
 
 
+@dataclass(frozen=True)
+class BreakerPermit:
+    """一次源调用的熔断许可：``probe`` 表示这是半开期的唯一探针。"""
+
+    probe: bool
+
+
+class USCircuitBreaker:
+    """US 域熔断桶（按 ``(domain, provider.name)`` 由服务实例分桶）。
+
+    普通失败按一次源调用记数，连续达阈值进入冷却；冷却内跳过；期满半开，
+    每个桶只允许一个 in-flight 探针——探针成功关闭熔断、失败重开。非探针的
+    在途结果不能提前关闭已开熔断。429/本地限流不计入（调用方不调 record）。
+    """
+
+    def __init__(
+        self,
+        threshold: int,
+        cooldown: float,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._threshold = threshold
+        self._cooldown = cooldown
+        self._clock = clock
+        self._failures = 0
+        self._open_until = 0.0
+        self._probe_inflight = False
+
+    def available(self) -> bool:
+        """闭态或半开（有探针名额）时为 True；仅供观测/测试。"""
+        return self._clock() >= self._open_until
+
+    def is_open(self) -> bool:
+        return self._clock() < self._open_until
+
+    def acquire(self) -> BreakerPermit | None:
+        """取得调用许可；熔断中（含探针已被占用）返回 None。"""
+        now = self._clock()
+        if now < self._open_until:
+            return None
+        if self._open_until > 0.0:
+            # 半开：冷却已期满但尚未被探针关闭
+            if self._probe_inflight:
+                return None
+            self._probe_inflight = True
+            return BreakerPermit(probe=True)
+        return BreakerPermit(probe=False)
+
+    def record_success(self, permit: BreakerPermit) -> None:
+        if permit.probe:
+            self._open_until = 0.0
+            self._failures = 0
+            self._probe_inflight = False
+            logger.info("us provider probe succeeded; circuit closed")
+            return
+        if self._open_until == 0.0:
+            self._failures = 0
+
+    def record_failure(self, permit: BreakerPermit) -> None:
+        if permit.probe:
+            self._open_until = self._clock() + self._cooldown
+            self._failures = 0
+            self._probe_inflight = False
+            logger.warning("us provider probe failed; circuit re-opened for %.0fs", self._cooldown)
+            return
+        if self._open_until > 0.0:
+            return  # 非探针在途结果：不提前关闭，也不重复延长
+        self._failures += 1
+        if self._failures >= self._threshold:
+            self._open_until = self._clock() + self._cooldown
+            self._failures = 0
+            logger.warning("us provider circuit opened for %.0fs", self._cooldown)
+
+
 def cn_market_open(now: datetime) -> bool:
     """A股交易时段。仅按星期与钟点判断；节假日误判只影响 TTL 长短，无害。"""
     if now.weekday() >= 5:
@@ -129,12 +189,23 @@ def hk_market_open(now: datetime) -> bool:
     return (570 <= minutes <= 720) or (780 <= minutes <= 960)  # 9:30-12:00 / 13:00-16:00
 
 
-def quote_ttl_seconds(secid: str, settings: MarketDataSettings) -> float:
+def quote_ttl_seconds(
+    secid: str,
+    settings: MarketDataSettings,
+    *,
+    now: datetime | None = None,
+) -> float:
+    """按 secid 市场与可注入的统一时刻决定 TTL；US 用美东常规时段判定。"""
     market = secid.split(".", 1)[0]
-    now = datetime.now(_CST)
-    if market in ("1", "0") and cn_market_open(now):
+    if now is None:
+        now_cst = datetime.now(_CST)
+    else:
+        now_cst = now.astimezone(_CST)
+    if market in ("1", "0") and cn_market_open(now_cst):
         return settings.quote_ttl_open
-    if market in ("116", "100") and hk_market_open(now):
+    if market in ("116", "100") and hk_market_open(now_cst):
+        return settings.quote_ttl_open
+    if is_us_market(market) and us_market_open(now_cst):
         return settings.quote_ttl_open
     return settings.quote_ttl_closed
 
@@ -155,6 +226,9 @@ class QuoteService:
         providers: list[QuoteProvider],
         settings: MarketDataSettings | None = None,
         suggest_provider: SearchProvider | None = None,
+        *,
+        resolver: InstrumentResolver | None = None,
+        us_providers: Sequence[QuoteProvider] | None = None,
     ) -> None:
         self._store = store
         self._providers = providers
@@ -167,68 +241,53 @@ class QuoteService:
             )
             for p in providers
         }
+        # US 链默认复用同一组 provider 实例（facade 显式注入 US 链）
+        self._us_providers: list[QuoteProvider] = (
+            list(us_providers) if us_providers is not None else list(providers)
+        )
+        self._us_breakers = {
+            p.name: USCircuitBreaker(
+                self._settings.breaker_threshold, self._settings.breaker_cooldown
+            )
+            for p in self._us_providers
+        }
+        self._resolver = resolver or InstrumentResolver(store, suggest_provider)
         self._cache: dict[str, tuple[Quote, float]] = {}
+
+    @property
+    def resolver(self) -> InstrumentResolver:
+        return self._resolver
 
     # ------------------------------------------------------------------
     # 解析
     # ------------------------------------------------------------------
 
-    async def _resolve(self, symbols: list[str]) -> tuple[dict[str, Instrument], list[dict[str, object]]]:
-        """本地解析 + suggest 在线兜底（0 候选且兜底可用时）。"""
+    async def _resolve(
+        self, symbols: list[str]
+    ) -> tuple[dict[str, Instrument], list[dict[str, object]]]:
+        """共享 resolver 解析：唯一候选解析成功；多候选 ambiguous；空 not_found。"""
         resolved: dict[str, Instrument] = {}
         unresolved: list[dict[str, object]] = []
-
-        miss: list[str] = []
-        for sym in symbols:
-            candidates = await asyncio.to_thread(
-                lookup_instruments, self._store, sym
-            )
-            if len(candidates) == 1:
-                resolved[sym] = candidates[0]
-            elif not candidates:
-                miss.append(sym)
-            else:
+        lookups = await self._resolver.lookup_batch(symbols)
+        for sym, lookup in zip(symbols, lookups):
+            inst = lookup.resolved
+            if inst is not None:
+                resolved[sym] = inst
+            elif lookup.candidates:
                 unresolved.append(
                     {
                         "symbol": sym,
                         "reason": "ambiguous",
-                        "candidates": [_inst_dict(i) for i in candidates[:5]],
+                        "candidates": [_inst_dict(i) for i in lookup.candidates[:5]],
                     }
                 )
-
-        # 本地 0 候选的走 suggest 兜底；兜底不可用/失败则如实报 unresolved
-        for sym in miss:
-            online = await self._suggest_lookup(sym)
-            if online is None:
+            else:
+                if lookup.note:
+                    logger.info("resolve %r: %s", sym, lookup.note)
                 unresolved.append(
                     {"symbol": sym, "reason": "not_found", "candidates": []}
                 )
-            elif isinstance(online, Instrument):
-                resolved[sym] = online
-                await asyncio.to_thread(self._store.upsert_instrument, online)
-            else:  # 多候选，歧义
-                unresolved.append(
-                    {
-                        "symbol": sym,
-                        "reason": "ambiguous",
-                        "candidates": [_inst_dict(i) for i in online[:5]],
-                    }
-                )
         return resolved, unresolved
-
-    async def _suggest_lookup(
-        self, symbol: str
-    ) -> Instrument | list[Instrument] | None:
-        if self._suggest is None:
-            return None
-        try:
-            results = await self._suggest.fetch_suggest(
-                suggest_query_for(symbol)
-            )
-        except ProviderError as exc:
-            logger.warning("suggest fallback failed for %r: %s", symbol, exc)
-            return None
-        return pick_suggest_result(symbol, results)
 
     # ------------------------------------------------------------------
     # 行情获取
@@ -244,18 +303,41 @@ class QuoteService:
         outcome = QuoteOutcome(unresolved=unresolved)
         fresh_by_secid: dict[str, dict[str, object]] = {}
 
-        needed: list[str] = []
+        needed_legacy: list[str] = []
+        needed_us: list[str] = []
         for secid in dict.fromkeys(secid_of.values()):  # 去重且保序
             cached = self._cache.get(secid)
             if cached is not None and cached[1] > time.monotonic():
                 fresh_by_secid[secid] = _quote_dict(cached[0], stale=False)
+            elif is_us_secid(secid):
+                needed_us.append(secid)
             else:
-                needed.append(secid)
+                needed_legacy.append(secid)
 
-        if needed:
-            fetched, degraded = await self._fetch_with_failover(needed)
+        # 两域互不丢行：一边全部失败仍交付另一边结果；失败域的 symbol 以
+        # sources_unavailable 显式暴露，只有所有已解析 secid 都拿不到行才整体报错
+        failed_secids: set[str] = set()
+        domain_errors: list[str] = []
+        for domain, needed in (("legacy", needed_legacy), ("us", needed_us)):
+            if not needed:
+                continue
+            try:
+                if domain == "legacy":
+                    fetched, degraded = await self._fetch_with_failover(needed)
+                else:
+                    fetched, degraded = await self._fetch_us_quotes(needed)
+            except AllSourcesUnavailable as exc:
+                domain_errors.extend(exc.errors)
+                failed_secids.update(needed)
+                logger.warning(
+                    "domain=quote %s sources unavailable for %d symbols: %s",
+                    domain, len(needed), "; ".join(exc.errors),
+                )
+                continue
             fresh_by_secid.update(fetched)
             outcome.degraded = outcome.degraded or degraded
+        if failed_secids and not fresh_by_secid:
+            raise AllSourcesUnavailable(domain_errors)
 
         for sym in symbols:
             secid = secid_of.get(sym)
@@ -263,6 +345,10 @@ class QuoteService:
                 continue  # 解析失败的已在 unresolved 中
             if secid in fresh_by_secid:
                 outcome.quotes.append(fresh_by_secid[secid])
+            elif secid in failed_secids:
+                outcome.unresolved.append(
+                    {"symbol": sym, "reason": "sources_unavailable", "candidates": []}
+                )
             else:
                 # 上游未返回该 secid 且本地无快照：显式暴露，不静默跳过
                 outcome.unresolved.append(
@@ -328,10 +414,167 @@ class QuoteService:
             return snapshots, True
         raise AllSourcesUnavailable(errors)
 
+    # ------------------------------------------------------------------
+    # US 域
+    # ------------------------------------------------------------------
+
+    async def _fetch_us_quotes(
+        self, secids: list[str]
+    ) -> tuple[dict[str, dict[str, object]], bool]:
+        """US 批：按输入顺序切片（≤20/批、≤3 批）并发；缺项交备源；仍缺查本地旧快照。
+
+        返回 ``(secid -> row, degraded)``。只有没有任何可返回行且源均不可用时
+        才抛 :class:`AllSourcesUnavailable`；可解析的正常空响应而无快照时返回空
+        dict（上层按 no_data 暴露）。缓存落库与 TTL 只写新回包，stale 快照不进入
+        新鲜内存缓存。
+        """
+        batches = [
+            secids[i : i + US_QUOTE_BATCH_SIZE]
+            for i in range(0, len(secids), US_QUOTE_BATCH_SIZE)
+        ][:US_QUOTE_MAX_BATCHES]
+        outcomes = await asyncio.gather(
+            *(self._fetch_us_batch(batch) for batch in batches)
+        )
+        result: dict[str, Quote] = {}
+        errors: list[str] = []
+        any_normal = False
+        for fetched, batch_errors, normal in outcomes:
+            result.update(fetched)
+            errors.extend(batch_errors)
+            any_normal = any_normal or normal
+
+        if result:
+            self._write_cache(result)
+            await asyncio.to_thread(
+                self._store.upsert_snapshots, list(result.values())
+            )
+
+        missing = [s for s in secids if s not in result]
+        stale = (
+            await asyncio.to_thread(self._store.get_snapshots, missing)
+            if missing
+            else {}
+        )
+        if not result and not stale:
+            if any_normal:
+                return {}, False  # 正常空响应：上层按 no_data 暴露
+            raise AllSourcesUnavailable(errors)
+        if stale:
+            logger.warning(
+                "us quote sources unavailable for %d symbols; returning stale "
+                "snapshots: %s",
+                len(stale),
+                "; ".join(errors),
+            )
+        rows = _quotes_to_dicts(result, stale=False)
+        rows.update(stale)
+        return rows, bool(stale)
+
+    async def _fetch_us_batch(
+        self, batch: list[str]
+    ) -> tuple[dict[str, Quote], list[str], bool]:
+        """单批沿 US 链：一个批只把缺失项发给备源；返回 (fetched, errors, any_normal)。"""
+        errors: list[str] = []
+        result: dict[str, Quote] = {}
+        pending = list(batch)
+        any_normal = False
+
+        for provider in self._us_providers:
+            if not pending:
+                break
+            breaker = self._us_breakers[provider.name]
+            permit = breaker.acquire()
+            if permit is None:
+                errors.append(f"[{provider.name}] circuit open, skipped")
+                logger.info(
+                    "domain=quote us provider=%s skipped (circuit open) affected=%d",
+                    provider.name,
+                    len(pending),
+                )
+                continue
+            try:
+                fetched, batch_errors, normal, last_exc = await self._call_us_provider(
+                    provider, pending, self._settings.retries_per_source
+                )
+            except BaseException:
+                # 取消/未知异常：探针名额必须释放，否则半开永久卡死
+                if permit.probe:
+                    breaker.record_failure(permit)
+                raise
+            errors.extend(batch_errors)
+            if fetched is None:
+                counted = last_exc is None or last_exc.counts_toward_breaker
+                if counted or permit.probe:
+                    breaker.record_failure(permit)
+                    logger.warning(
+                        "domain=quote operation=quotes provider=%s failed affected=%d",
+                        provider.name,
+                        len(pending),
+                    )
+                else:
+                    logger.warning(
+                        "domain=quote operation=quotes provider=%s rate limited "
+                        "affected=%d; switching source without breaker count",
+                        provider.name,
+                        len(pending),
+                    )
+                continue
+            breaker.record_success(permit)
+            any_normal = any_normal or normal
+            if fetched:
+                result.update(fetched)
+                pending = [s for s in pending if s not in fetched]
+                if provider is not self._us_providers[0]:
+                    logger.info(
+                        "domain=quote operation=quotes provider=%s backup took over "
+                        "affected=%d",
+                        provider.name,
+                        len(fetched),
+                    )
+            else:
+                logger.info(
+                    "domain=quote operation=quotes provider=%s returned no rows for "
+                    "affected=%d; trying next source",
+                    provider.name,
+                    len(pending),
+                )
+        return result, errors, any_normal
+
+    async def _call_us_provider(
+        self, provider: QuoteProvider, secids: list[str], retries: int
+    ) -> tuple[dict[str, Quote] | None, list[str], bool, ProviderError | None]:
+        """带同源重试的单次源调用：临时性失败首试 + 0.3s 后重试 1 次；其余立即切源。
+
+        返回 ``(fetched, errors, normal, last_exc)``；``normal`` 表示源正常响应。
+        非 ``ProviderError`` 的异常（解析器缺陷、畸形包触发的溢出等）按不可重试
+        schema 失败处理并计入熔断，绝不从 ``gather`` 冒出而丢掉同批正常行。
+        """
+        errors: list[str] = []
+        last_exc: ProviderError | None = None
+        for attempt in range(retries + 1):
+            try:
+                fetched = await provider.fetch_quotes(secids)
+                return fetched, errors, True, last_exc
+            except ProviderError as exc:
+                errors.append(str(exc))
+                last_exc = exc
+                if not exc.retryable:
+                    break
+                if attempt < retries:
+                    await asyncio.sleep(RETRY_BACKOFF_SECONDS)
+            except Exception as exc:
+                exc = ProviderError(provider.name, f"schema: unexpected {type(exc).__name__}: {exc}", retryable=False)
+                logger.warning("domain=quote provider=%s unexpected error: %r", provider.name, exc)
+                errors.append(str(exc))
+                last_exc = exc
+                break
+        return None, errors, False, last_exc
+
     def _write_cache(self, quotes: dict[str, Quote]) -> None:
         now = time.monotonic()
+        now_dt = datetime.now(timezone.utc)
         for secid, quote in quotes.items():
-            ttl = quote_ttl_seconds(secid, self._settings)
+            ttl = quote_ttl_seconds(secid, self._settings, now=now_dt)
             self._cache[secid] = (quote, now + ttl)
 
 
