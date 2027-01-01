@@ -23,6 +23,7 @@ class AmbiguousProvider(ValueError):
 
 def credentials(
     role: str, legacy: str, *, default_url: str = "",
+    models: tuple[str | None, str | None] | None = None,
     values: tuple[str | None, str | None, str | None, str | None] | None = None,
 ) -> tuple[str, str]:
     """Resolve one role's key and URL together. Models are independent overrides."""
@@ -41,5 +42,10 @@ def credentials(
         message = f"Ambiguous provider configuration. Set {key_name} and {url_name} together."
         logger.error(message)
         raise AmbiguousProvider(message)
+    model_name = f"{role}_MODEL"
+    old_model_name = "SILICONFLOW_RERANK_MODEL" if legacy == "SILICONFLOW" else f"{legacy}_MODEL"
+    current, old = models if models is not None else (os.getenv(model_name), os.getenv(old_model_name))
+    if url and url != (old_url or default_url) and not (current or "").strip() and (old or "").strip():
+        logger.warning("Endpoint changed. Set %s explicitly to avoid inheriting %s", model_name, old_model_name)
     return (resolve(key_name, key, old_key_name, old_key),
             resolve(url_name, url, old_url_name, old_url, default_url))

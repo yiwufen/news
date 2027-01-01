@@ -6,8 +6,12 @@ import hashlib
 import json
 import logging
 import os
+import re
+import sys
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -16,7 +20,7 @@ import faiss
 import numpy as np
 
 from src.knowledge_base import KnowledgeUnit
-from src.offline_health import IndexRebuildRequired
+from src.offline_health import IndexRebuildRequired, InvalidEmbedding
 from src.retrieval.embedding import EmbeddingProvider, validate_vectors
 
 logger = logging.getLogger(__name__)
@@ -24,7 +28,39 @@ logger = logging.getLogger(__name__)
 _INDEX_FILE = "faiss.index"
 _ID_MAP_FILE = "id_map.json"
 _MANIFEST_FILE = "manifest.json"
-_KEEP_GENERATIONS = 2
+
+
+@contextmanager
+def _writer_lock(directory: Path) -> Iterator[None]:
+    """One OS-owned, nonblocking lease for all writers on this local volume.
+
+    Closing the descriptor (including on process exit) releases the lease.
+    Never unlink the lock file while another process might have it open.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".writer.lock").open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("Vector writer busy or locking unavailable. Retry later.") from exc
+        yield
+
+
+def _verify_alignment(idx: faiss.Index, ids: dict[int, str], dim: int) -> dict[int, int]:
+    positions = _build_internal_of(idx)
+    if (idx.d != dim or dim <= 0 or idx.ntotal != len(ids)
+            or len(set(ids.values())) != len(ids)
+            or any(not isinstance(v, str) or not v for v in ids.values())
+            or positions.keys() != ids.keys()):
+        raise IndexRebuildRequired()
+    return positions
+
 
 
 def _build_internal_of(idx: faiss.Index | None) -> dict[int, int]:
@@ -72,6 +108,8 @@ class _VectorSnapshot:
     version_sig: tuple[int, int, int] | None  # (mtime_ns, size, ino)
     generation: int
     embedding_space: str | None = None
+    files: tuple[Path, Path] | None = None
+    file_versions: tuple[tuple[int, int, int] | None, ...] = ()
 
 
 _EMPTY_SNAPSHOT = _VectorSnapshot(
@@ -168,12 +206,6 @@ class VectorIndex:
     def _id_map_path(self) -> Path:
         return self._vec_dir / _ID_MAP_FILE
 
-    def _gen_index_path(self, gen: int) -> Path:
-        return self._vec_dir / f"faiss.{gen}.index"
-
-    def _gen_id_map_path(self, gen: int) -> Path:
-        return self._vec_dir / f"id_map.{gen}.json"
-
     @staticmethod
     def _file_sig(path: Path) -> tuple[int, int, int] | None:
         try:
@@ -210,16 +242,25 @@ class VectorIndex:
             sig_before = self._file_sig(manifest_path)
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             gen = int(manifest.get("generation", 0))
+            token = str(manifest.get("token", gen))
+            if (not re.fullmatch(r"[0-9]+(?:-[0-9a-f]{32})?", token)
+                    or manifest["index_file"] != f"faiss.{token}.index"
+                    or manifest["id_map_file"] != f"id_map.{token}.json"):
+                raise IndexRebuildRequired()
             idx_file = self._vec_dir / str(manifest["index_file"])
             idmap_file = self._vec_dir / str(manifest["id_map_file"])
             if not idx_file.exists() or not idmap_file.exists():
                 return None
             loaded_idx = faiss.read_index(str(idx_file))
             assert loaded_idx is not None
-            raw: dict[str, str] = json.loads(idmap_file.read_text(encoding="utf-8"))
+            encoded = idmap_file.read_bytes()
+            raw: dict[str, str] = json.loads(encoded)
             id_map = {int(k): v for k, v in raw.items()}
-            if loaded_idx.ntotal != len(id_map):
-                return None
+            positions = _verify_alignment(loaded_idx, id_map, manifest.get("dimension", loaded_idx.d))
+            if manifest.get("ntotal", loaded_idx.ntotal) != loaded_idx.ntotal:
+                raise IndexRebuildRequired()
+            if "id_map_sha256" in manifest and manifest["id_map_sha256"] != hashlib.sha256(encoded).hexdigest():
+                raise IndexRebuildRequired()
             sig_after = self._file_sig(manifest_path)
             if sig_before != sig_after:
                 return None
@@ -228,7 +269,9 @@ class VectorIndex:
                 index=loaded_idx,
                 id_map=id_map,
                 reverse_map=reverse_map,
-                internal_of=_build_internal_of(loaded_idx),
+                internal_of=positions,
+                files=(idx_file, idmap_file),
+                file_versions=(self._file_sig(idx_file), self._file_sig(idmap_file)),
                 dim=loaded_idx.d,
                 next_id=max(id_map.keys(), default=-1) + 1,
                 version_sig=sig_after,
@@ -250,14 +293,15 @@ class VectorIndex:
             raw = json.loads(idmap_path.read_text(encoding="utf-8"))
             id_map = {int(k): v for k, v in raw.items()}
         sig_after = self._file_sig(idx_path)
-        if sig_before != sig_after or (id_map and loaded_idx.ntotal != len(id_map)):
+        positions = _verify_alignment(loaded_idx, id_map, loaded_idx.d)
+        if sig_before != sig_after:
             return None
         reverse_map = {v: k for k, v in id_map.items()}
         return _VectorSnapshot(
             index=loaded_idx,
             id_map=id_map,
             reverse_map=reverse_map,
-            internal_of=_build_internal_of(loaded_idx),
+            internal_of=positions,
             dim=loaded_idx.d,
             next_id=max(id_map.keys(), default=-1) + 1,
             version_sig=sig_after,
@@ -313,23 +357,46 @@ class VectorIndex:
         with self._lock:
             return self._maybe_reload_locked()
 
-    def _prune_old_generations(self, keep_gen: int) -> None:
-        """Best-effort cleanup of old generation files, keeping recent generations."""
-        min_keep = max(1, keep_gen - _KEEP_GENERATIONS + 1)
-        for path in self._vec_dir.glob("faiss.*.index"):
-            parts = path.name.split(".")
-            if len(parts) == 3 and parts[1].isdigit() and int(parts[1]) < min_keep:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        for path in self._vec_dir.glob("id_map.*.json"):
-            parts = path.name.split(".")
-            if len(parts) == 3 and parts[1].isdigit() and int(parts[1]) < min_keep:
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+    def _active_for_write(self) -> _VectorSnapshot:
+        # Unlike readers, a writer must never fall back to an older snapshot.
+        # Reuse only a fully validated immutable pair. Avoid holding a
+        # redundant second copy of FAISS in memory on each incremental append.
+        current = self._snapshot
+        if (current.files and self._active_trigger_sig() == current.version_sig
+                and tuple(self._file_sig(p) for p in current.files) == current.file_versions):
+            return current
+        current = self._read_pair_from_disk()
+        if current is None or self._active_trigger_sig() != current.version_sig:
+            raise IndexRebuildRequired()
+        if current.index is None and self._id_map_path().exists():
+            raise IndexRebuildRequired()
+        return current
+
+    def preflight(self) -> None:
+        """Reject unverified spaces before starting normal ingestion. No API calls."""
+        snap = self._ensure_fresh()
+        self._check_space(snap, writing=True)
+        if snap.index is None and self._id_map_path().exists():
+            raise IndexRebuildRequired()
+
+    def _sync_directory(self) -> None:
+        if sys.platform != "win32":
+            fd = os.open(self._vec_dir, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def _retire(self, token: object) -> None:
+        # Only retire our explicitly linked grandparent. Never glob legacy,
+        # unrelated, rolled-back, or abandoned files after an interrupted write.
+        if not isinstance(token, str) or not re.fullmatch(r"[0-9]+-[0-9a-f]{32}", token):
+            return
+        for name in (f"faiss.{token}.index", f"id_map.{token}.json"):
+            try:
+                (self._vec_dir / name).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not retire old vector artifact")
 
     def _save_snapshot(
         self,
@@ -338,41 +405,41 @@ class VectorIndex:
         reverse_map: dict[str, int],
         dim: int,
         next_id: int,
-        base_gen: int,
+        base: _VectorSnapshot,
     ) -> _VectorSnapshot:
         """Write versioned paired files and atomically swap ``manifest.json``."""
-        self._vec_dir.mkdir(parents=True, exist_ok=True)
-        # Read latest generation on disk if present to remain monotonic across processes
-        disk_gen = base_gen
+        positions = _verify_alignment(idx, id_map, dim)
+        if self._active_trigger_sig() != base.version_sig:
+            raise RuntimeError("Stale vector writer. Retry against the active generation.")
         manifest_path = self._manifest_path()
-        if manifest_path.exists():
-            try:
-                disk_gen = max(
-                    disk_gen,
-                    int(json.loads(manifest_path.read_text(encoding="utf-8")).get("generation", 0)),
-                )
-            except Exception:
-                pass
-        new_gen = disk_gen + 1
-
-        suffix = f".{os.getpid()}.{uuid4().hex[:8]}.tmp"
-        idx_target = self._gen_index_path(new_gen)
-        idmap_target = self._gen_id_map_path(new_gen)
+        previous = json.loads(manifest_path.read_bytes()) if manifest_path.exists() else {}
+        new_gen = base.generation + 1
+        token = f"{new_gen}-{uuid4().hex}"
+        suffix = f".{os.getpid()}.{uuid4().hex}.tmp"
+        idx_target = self._vec_dir / f"faiss.{token}.index"
+        idmap_target = self._vec_dir / f"id_map.{token}.json"
         idx_tmp = str(idx_target) + suffix
         idmap_tmp = str(idmap_target) + suffix
         manifest_tmp = str(manifest_path) + suffix
 
         try:
             faiss.write_index(idx, idx_tmp)
-            raw = {str(k): v for k, v in id_map.items()}
-            Path(idmap_tmp).write_text(
-                json.dumps(raw, ensure_ascii=False), encoding="utf-8"
-            )
+            encoded = json.dumps(id_map, ensure_ascii=False).encode()
+            Path(idmap_tmp).write_bytes(encoded)
+            for filename in (idx_tmp, idmap_tmp):
+                with open(filename, "rb+") as artifact:
+                    os.fsync(artifact.fileno())
             _atomic_replace(idmap_tmp, str(idmap_target))
             _atomic_replace(idx_tmp, str(idx_target))
+            self._sync_directory()
 
             manifest_payload = {
                 "generation": new_gen,
+                "token": token,
+                "previous_token": previous.get("token"),
+                "dimension": dim,
+                "index_bytes": idx_target.stat().st_size,
+                "id_map_sha256": hashlib.sha256(encoded).hexdigest(),
                 "index_file": idx_target.name,
                 "id_map_file": idmap_target.name,
                 "ntotal": int(idx.ntotal),
@@ -381,7 +448,12 @@ class VectorIndex:
             Path(manifest_tmp).write_text(
                 json.dumps(manifest_payload, ensure_ascii=False), encoding="utf-8"
             )
+            with open(manifest_tmp, "rb+") as artifact:
+                os.fsync(artifact.fileno())
+            if self._active_trigger_sig() != base.version_sig:
+                raise RuntimeError("Active vector generation changed during write")
             _atomic_replace(manifest_tmp, str(manifest_path))
+            self._sync_directory()
         except Exception:
             for tmp in (idx_tmp, idmap_tmp, manifest_tmp):
                 try:
@@ -390,12 +462,15 @@ class VectorIndex:
                     pass
             raise
 
-        self._prune_old_generations(new_gen)
+        if previous.get("previous_token") != previous.get("token"):
+            self._retire(previous.get("previous_token"))
         new_snap = _VectorSnapshot(
             index=idx,
             id_map=id_map,
             reverse_map=reverse_map,
-            internal_of=_build_internal_of(idx),
+            internal_of=positions,
+            files=(idx_target, idmap_target),
+            file_versions=(self._file_sig(idx_target), self._file_sig(idmap_target)),
             dim=dim,
             next_id=next_id,
             version_sig=self._file_sig(manifest_path),
@@ -422,10 +497,12 @@ class VectorIndex:
             raise IndexRebuildRequired()
         if snap.index is None:
             return
-        if snap.embedding_space is None and not writing:
-            return  # Legacy compatibility, explicitly logged during load.
-        if snap.embedding_space != self._space_id():
+        if (writing or snap.embedding_space is not None) and snap.embedding_space != self._space_id():
             raise IndexRebuildRequired()
+        if snap.dim is not None:
+            expect = getattr(self._provider, "expect_dimension", None)
+            if expect is not None:
+                expect(snap.dim)
 
     def _query_vector(self, snap: _VectorSnapshot, query_text: str) -> np.ndarray:
         self._check_space(snap)
@@ -438,18 +515,12 @@ class VectorIndex:
 
     def _save(self) -> None:
         """Persist current snapshot atomically (back-compat helper)."""
-        snap = self._snapshot
-        if snap.index is None or snap.dim is None:
-            return
-        self._check_space(snap, writing=True)
-        self._save_snapshot(
-            snap.index,
-            snap.id_map,
-            snap.reverse_map,
-            snap.dim,
-            snap.next_id,
-            snap.generation,
-        )
+        with _writer_lock(self._vec_dir):
+            snap = self._active_for_write()
+            if snap.index is None or snap.dim is None:
+                return
+            self._check_space(snap, writing=True)
+            self._save_snapshot(snap.index, snap.id_map, snap.reverse_map, snap.dim, snap.next_id, snap)
 
     def _create_index(self, dim: int) -> faiss.Index:
         """Create a new FAISS IndexIDMap wrapping IndexFlatIP."""
@@ -469,9 +540,13 @@ class VectorIndex:
         if not units:
             return 0
 
-        snap = self._ensure_fresh()
-        self._check_space(snap, writing=True)
-        new_units = [u for u in units if u.ku_id not in snap.reverse_map]
+        with _writer_lock(self._vec_dir):
+            snap = self._active_for_write()
+            self._check_space(snap, writing=True)
+            return self._append(snap, units, batch_size)
+
+    def _append(self, snap: _VectorSnapshot, units: list[KnowledgeUnit], batch_size: int) -> int:
+        new_units = list({u.ku_id: u for u in units if u.ku_id not in snap.reverse_map}.values())
         if not new_units:
             return 0
 
@@ -481,10 +556,8 @@ class VectorIndex:
             batch = new_units[i : i + batch_size]
             texts = [build_embedding_text(u) for u in batch]
             batch_vecs = self._provider.embed(texts)
-            if len(batch_vecs) != len(batch):
-                raise RuntimeError(
-                    f"Embedding provider returned {len(batch_vecs)} vectors for {len(batch)} units"
-                )
+            if not isinstance(batch_vecs, list) or len(batch_vecs) != len(batch):
+                raise InvalidEmbedding()
             all_vectors.extend(batch_vecs)
             logger.info("Embedded %d/%d vectors", len(all_vectors), len(new_units))
 
@@ -516,7 +589,7 @@ class VectorIndex:
 
         self._check_space(snap, writing=True)
         self._save_snapshot(
-            new_idx, id_map, reverse_map, dim, next_id, snap.generation
+            new_idx, id_map, reverse_map, dim, next_id, snap
         )
         return len(new_units)
 
@@ -579,23 +652,26 @@ class VectorIndex:
             return 0
         return snap.index.ntotal
 
-    def rebuild(self, units: list[KnowledgeUnit], *, batch_size: int = 20) -> int:
-        """Atomic full rebuild: build new generation first, then swap manifest.
+    def rebuild(
+        self, units: list[KnowledgeUnit] | Callable[[], list[KnowledgeUnit]], *, batch_size: int = 20,
+    ) -> int:
+        """Acquire the same lease before reading the rebuild input from SQLite."""
+        with _writer_lock(self._vec_dir):
+            snap = self._active_for_write()
+            if not callable(units) and self._loaded and snap.version_sig != self._snapshot.version_sig:
+                raise RuntimeError("Stale rebuild input. Reload the units and retry.")
+            return self._rebuild(snap, units() if callable(units) else units, batch_size)
 
-        Never deletes live on-disk index files before the new generation is
-        committed, preventing online dense-retrieval outages during rebuilds.
-        """
-        base_gen = self._snapshot.generation
+    def _rebuild(self, base: _VectorSnapshot, units: list[KnowledgeUnit], batch_size: int) -> int:
+        same_space = base.index is not None and base.embedding_space == self._space_id()
+        if same_space:
+            self._check_space(base, writing=True)
         if not units:
-            # Empty rebuild: clear manifest/legacy files explicitly
-            for path in (self._manifest_path(), self._index_path(), self._id_map_path()):
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            with self._lock:
-                self._snapshot = _EMPTY_SNAPSHOT
-                self._loaded = True
+            if base.dim is not None:
+                if not same_space:
+                    # No response to establish the new model's dimension.
+                    raise IndexRebuildRequired()
+                self._save_snapshot(self._create_index(base.dim), {}, {}, base.dim, 0, base)
             return 0
 
         all_vectors: list[list[float]] = []
@@ -603,13 +679,11 @@ class VectorIndex:
             batch = units[i : i + batch_size]
             texts = [build_embedding_text(u) for u in batch]
             batch_vecs = self._provider.embed(texts)
-            if len(batch_vecs) != len(batch):
-                raise RuntimeError(
-                    f"Embedding provider returned {len(batch_vecs)} vectors for {len(batch)} units"
-                )
+            if not isinstance(batch_vecs, list) or len(batch_vecs) != len(batch):
+                raise InvalidEmbedding()
             all_vectors.extend(batch_vecs)
 
-        dim = validate_vectors(all_vectors, len(units))
+        dim = validate_vectors(all_vectors, len(units), base.dim if same_space else None)
         new_idx = self._create_index(dim)
         arr = np.array(all_vectors, dtype=np.float32)
         faiss.normalize_L2(arr)
@@ -619,6 +693,6 @@ class VectorIndex:
         id_map = {int(j): u.ku_id for j, u in enumerate(units)}
         reverse_map = {u.ku_id: int(j) for j, u in enumerate(units)}
         self._save_snapshot(
-            new_idx, id_map, reverse_map, dim, len(units), base_gen
+            new_idx, id_map, reverse_map, dim, len(units), base
         )
         return len(units)

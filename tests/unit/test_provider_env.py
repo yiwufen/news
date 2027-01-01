@@ -222,3 +222,53 @@ def test_launchers_select_one_mount_and_image(tmp_path, explicit):
         assert service["volumes"][0]["source"] == str(expected / "data")
         assert service["environment"]["ADMIN_TOKEN"] == "fake-file"
         assert service["environment"]["JWT_SECRET"] == ("fake-shell" if name == "admin" else "fake-file")
+
+
+@pytest.mark.parametrize("kind", ["EMBEDDING", "RERANK", "OFFLINE_LLM"])
+def test_changed_endpoint_inheriting_model_warns(monkeypatch, tmp_path, caplog, kind):
+    from src.llm.config import LLMConfig
+
+    monkeypatch.chdir(tmp_path)
+    old, model, source, factory = {
+        "EMBEDDING": ("OPENAI_EMBEDDING", "MODEL", "BASE_URL", OpenAICompatEmbedding),
+        "RERANK": ("SILICONFLOW", "RERANK_MODEL", "BASE_URL", SiliconFlowReranker),
+        "OFFLINE_LLM": ("ANTHROPIC", "MODEL", "API_BASE_URL", LLMConfig),
+    }[kind]
+    monkeypatch.setenv(old + "_" + source, "https://fake-old.invalid")
+    monkeypatch.setenv(old + "_" + model, "fake-model")
+    monkeypatch.setenv(kind + "_MODEL", "   ")
+    monkeypatch.setenv(kind + "_BASE_URL", "https://fake-new.invalid")
+    monkeypatch.setenv(kind + "_API_KEY", "fake-key")
+    factory()
+    assert kind + "_MODEL" in caplog.text and "fake-" not in caplog.text
+
+
+def test_incomplete_embedding_or_ambiguous_optional_reranker(monkeypatch, caplog):
+    monkeypatch.setenv("EMBEDDING_API_KEY", "fake-key")
+    monkeypatch.setenv("EMBEDDING_BASE_URL", " ")
+    monkeypatch.delenv("OPENAI_EMBEDDING_BASE_URL", raising=False)
+    with pytest.raises(ValueError, match="EMBEDDING_BASE_URL"):
+        OpenAICompatEmbedding()
+    monkeypatch.delenv("KNOWLEDGE_RERANK_DISABLED", raising=False)
+    monkeypatch.setenv("RERANK_API_KEY", "fake-new")
+    monkeypatch.setenv("SILICONFLOW_API_KEY", "fake-old")
+    monkeypatch.setenv("SILICONFLOW_BASE_URL", "https://fake-old.invalid")
+    monkeypatch.delenv("RERANK_BASE_URL", raising=False)
+    assert try_create_reranker() is None
+    assert "RERANK_BASE_URL" in caplog.text and "fake-" not in caplog.text
+
+
+@pytest.mark.parametrize("conflict", ["KNOWLEDGE_DIR", "DATA_DIR", "file_data"])
+def test_mount_conflicts_fail_before_deploy_or_compose(tmp_path, conflict):
+    chosen = tmp_path / "staging.env"
+    chosen.write_text(f"KNOWLEDGE_DIR={tmp_path}/store\nADMIN_TOKEN=fake-secret\n"
+                      + ("DATA_DIR=/bad\n" if conflict == "file_data" else ""))
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "ENV_FILE": str(chosen),
+           "REPO_DIR": str(Path.cwd())}
+    if conflict != "file_data":
+        env[conflict] = "/other"
+    prefix = Path("deploy.sh").read_text().split("# --- 1. Pull latest code ---")[0]
+    for command in (["bash", "-c", prefix], ["bash", "deploy/compose.sh", "config", "--quiet"]):
+        result = subprocess.run(command, env=env, capture_output=True, text=True)
+        assert result.returncode != 0 and "DIR" in result.stderr
+        assert "fake-secret" not in result.stderr + result.stdout

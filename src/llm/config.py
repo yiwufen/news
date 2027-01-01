@@ -52,6 +52,7 @@ class LLMConfig(BaseSettings):
     def model_post_init(self, context: object) -> None:
         self.api_key, endpoint = credentials(
             "OFFLINE_LLM", "ANTHROPIC", default_url="https://api.anthropic.com",
+            models=(self.offline_model, self.default_model if "default_model" in self.model_fields_set else None),
             values=(self.offline_api_key, self.offline_base_url, self.api_key, self.base_url),
         )
         # Preserve the SDK's default when neither spelling supplied a URL.

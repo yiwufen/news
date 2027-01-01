@@ -148,6 +148,11 @@ class Progress(NamedTuple):
     invalid_success: bool
 
 
+def invalid_epoch_sql(column: str) -> str:
+    """Internal SQL expression for null, pre-year-one or future timestamps."""
+    return f"coalesce({column}, -62135596801) NOT BETWEEN -62135596800 AND unixepoch('now')"
+
+
 def document_progress(db_path: str) -> Progress:
     """All incremental inputs, regardless of an optional CLI time slice.
 
@@ -159,7 +164,7 @@ def document_progress(db_path: str) -> Progress:
     with closing(readonly(db_path)) as db:
         # SQLite accepts year zero. Reject epochs outside Python's datetime
         # range, future values and nulls instead of silently skipping them.
-        backlog, oldest, last, invalid = db.execute("""
+        backlog, oldest, last, invalid = db.execute(f"""
             WITH progress AS (
                 SELECT l.doc_id IS NULL AS pending,
                        CASE WHEN l.doc_id IS NULL
@@ -169,14 +174,12 @@ def document_progress(db_path: str) -> Progress:
                     ON l.doc_id = a.doc_id AND l.status = 'success'
             )
             SELECT count(*) FILTER (WHERE pending),
-                   min(coalesce(stamp, -62135596801)) FILTER (WHERE pending),
+                   CASE WHEN count(*) FILTER (WHERE pending AND {invalid_epoch_sql("stamp")}) = 0
+                        THEN min(stamp) FILTER (WHERE pending) END,
                    max(stamp) FILTER (WHERE NOT pending),
-                   count(*) FILTER (WHERE NOT pending AND
-                      coalesce(stamp, -62135596801) NOT BETWEEN -62135596800 AND unixepoch('now'))
+                   count(*) FILTER (WHERE NOT pending AND {invalid_epoch_sql("stamp")})
             FROM progress
         """).fetchone()
-        if oldest is not None and not -62135596800 <= oldest <= time.time():
-            oldest = None
         return Progress(backlog, oldest, None if invalid else last, bool(invalid))
 
 

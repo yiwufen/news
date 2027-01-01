@@ -68,6 +68,7 @@ REQUESTED_JWT_SECRET="${JWT_SECRET:-}"
 
 # Load env vars into shell so ${NEO4J_PASSWORD} interpolation works
 SELECTED_ENV_FILE="$(realpath -- "${ENV_FILE}")"
+ENV_FILE="${SELECTED_ENV_FILE}" bash "${REPO_DIR}/deploy/compose.sh" --check-paths
 set -a
 source "${SELECTED_ENV_FILE}"
 set +a
@@ -105,7 +106,7 @@ git clean -fd
 git pull --ff-only origin master
 
 # --- 2. Ensure data directory exists ---
-mkdir -p "${DATA_DIR:-${KNOWLEDGE_DIR}/data}"
+mkdir -p "${KNOWLEDGE_DIR}/data"
 
 # --- 3. Pull pinned images & recreate containers ---
 # Pulls go through the docker daemon: if ghcr.io is unreachable from the

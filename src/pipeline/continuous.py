@@ -36,6 +36,7 @@ from src.offline_health import TRIP_THRESHOLD, BreakerState, active_monitor, cat
 from src.pipeline.circuit_breaker import CircuitBreaker, CircuitOpenError
 from src.provider_env import AmbiguousProvider
 from src.retrieval.indexing import KnowledgeIndexBuilder
+from src.vector_coverage import vector_coverage
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +238,25 @@ class ContinuousPipeline:
                 errors=["[circuit_breaker] run halted"],
                 circuit_breaker=breaker.snapshot(),
             )
+
+        if not dry_run and self._vector_index is not None:
+            try:
+                self._vector_index.preflight()
+            except Exception as exc:
+                reason = category(exc)
+                logger.error("Vector preflight blocked ingestion (%s). Verify the index before retrying.", reason)
+                observe("index", reason)
+                if monitor:
+                    monitor.complete(breaker.snapshot(), 0, 0)
+                return ContinuousRunResult(nodes_created=0, edges_created=0,
+                                           errors=[f"[index] preflight blocked: {reason}"],
+                                           circuit_breaker=breaker.snapshot())
+
+            # An authorized external backfill can resolve a gap even when
+            # there are no new articles to trigger another index operation.
+            previous = monitor.state.dependencies.get("index") if monitor else None
+            if previous and previous.status != "ok" and vector_coverage(self._db_path).state == "complete":
+                observe("index", "ok")
 
         succeeded = 0
         all_errors: list[str] = []
@@ -698,6 +718,14 @@ class ContinuousPipeline:
         context = BatchProcessingContext(
             entities_cache={e.entity_id: e for e in self.entity_repo.get_all()},
         )
+
+        # Do not erase a successful document log when migration is blocked.
+        if self._vector_index is not None:
+            try:
+                self._vector_index.preflight()
+            except Exception as exc:
+                return DocumentProcessingResult(doc_id=doc_id, status="failed", failed_stage="index",
+                                                error_message=f"index failed: {category(exc)}")
 
         # Clear existing log entry so the doc can be reprocessed
         self.log_repo.log_batch([{

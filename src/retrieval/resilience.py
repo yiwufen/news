@@ -333,6 +333,11 @@ class CachedEmbeddingProvider:
     def dim(self) -> int:
         return self._provider.dim
 
+    def expect_dimension(self, dim: int) -> None:
+        expect = getattr(self._provider, "expect_dimension", None)
+        if expect is not None:
+            expect(dim)
+
     @property
     def embedding_endpoint(self) -> str:
         return getattr(self._provider, "embedding_endpoint", "")

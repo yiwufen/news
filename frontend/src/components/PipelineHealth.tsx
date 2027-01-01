@@ -9,7 +9,8 @@ const guidance: Record<string, string> = {
   stale: 'Heartbeat overdue. Check the ingestion worker and shared database.',
   detection_unavailable: 'Cannot verify the worker. Check Docker access and container inspection.',
   unknown_success: 'Check invalid success timestamps in the processing log.',
-  index: 'Vector indexing failed. Check the embedding model and index before retrying.',
+  index: 'Check the embedding model and index. Document success does not guarantee vector coverage.',
+  coverage_unavailable: 'Vector coverage unknown. Check the knowledge database and index mount.',
   stopped: 'No worker detected. Check knowledge-ingestion and process detection.',
   heartbeat_unavailable: 'Heartbeat unavailable. Check the worker version and shared database.',
   metrics_unavailable: 'Document counts unavailable. Check the shared database and schema.',
@@ -55,7 +56,7 @@ export default function PipelineHealth() {
       showIcon
       message={
         <Space wrap>
-          <Typography.Text strong>Offline pipeline · {offline.state ?? 'unknown'}</Typography.Text>
+          <Typography.Text strong>Offline pipeline · {offline.state?.replace(/_/g, ' ') ?? 'unknown'}</Typography.Text>
           <Tag>Worker {offline.detection_available === false ? 'unknown' : offline.running ? 'running' : 'stopped'}</Tag>
           <Tag>Fetch {fetch.detection_available === false ? 'unknown' : fetch.running ? 'running' : 'stopped'}</Tag>
           <Typography.Text type="secondary">{mode}</Typography.Text>
@@ -89,7 +90,14 @@ export default function PipelineHealth() {
               )
             })}
           </Space>
-          {offline.dependencies?.index?.status === 'rebuild_required' &&
+          {offline.vector_coverage && (
+            <span>Vector coverage <b>{offline.vector_coverage.state}</b>
+              {offline.vector_coverage.missing_units != null && ` · ${offline.vector_coverage.missing_units.toLocaleString()} missing unit${offline.vector_coverage.missing_units === 1 ? "" : "s"}`}
+            </span>
+          )}
+          {offline.vector_coverage?.state === 'incomplete' &&
+            'After verifying the model and backup, authorize knowledge-cli index-vectors to backfill missing units.'}
+          {(offline.vector_coverage?.state === 'unverified' || offline.dependencies?.index?.status === 'rebuild_required') &&
             'Confirm the configured embedding space before running knowledge-cli index-vectors --rebuild.'}
           {observations.some(([, obs]) => obs.status.startsWith('auth_')) && 'Check the affected provider’s key and endpoint.'}
           {observations.some(([, obs]) => obs.status === 'quota_429') && 'Check provider quota and rate limits.'}

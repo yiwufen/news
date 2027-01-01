@@ -564,3 +564,134 @@ def test_vector_space_identity_and_legacy_guard(tmp_path, caplog):
     assert VectorIndex(path, model_b).rebuild([unit_a, unit_b]) == 2
     with pytest.raises(RuntimeError, match="rebuild"):
         old.index_units([unit_a])
+
+
+class _Axes:
+    dim = 2
+
+    def __init__(self, model="A"):
+        self.model_name = model
+
+    def embed(self, texts):
+        return [[1., 0.] if text.startswith("a") else [0., 1.] for text in texts]
+
+
+def _publish(path, name, model, rebuild, paused, resume, results):
+    import src.retrieval.vector_index as module
+
+    replace = module._atomic_replace
+
+    def pause(src, dst):
+        replace(src, dst)
+        if name == "a" and Path(dst).name.startswith("id_map."):
+            paused.set()
+            assert resume.wait(30)
+
+    module._atomic_replace = pause
+    writer = VectorIndex(path, _Axes(model))
+    try:
+        (writer.rebuild if rebuild else writer.index_units)([_make_unit(name, name)])
+        results.put("ok")
+    except RuntimeError as error:
+        results.put(str(error))
+
+
+@pytest.mark.parametrize("model,rebuild", [("A", False), ("B", False), ("B", True)])
+def test_multiprocess_publication(tmp_path, model, rebuild):
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    path = str(tmp_path / "news.db")
+    paused, resume, results = ctx.Event(), ctx.Event(), ctx.Queue()
+    first, second = [
+        ctx.Process(target=_publish, args=(path, name, role, full, paused, resume, results))
+        for name, role, full in [("a", "A", False), ("b", model, rebuild)]
+    ]
+    first.start()
+    try:
+        assert paused.wait(20)
+        second.start()
+        second.join(15)
+        assert second.exitcode == 0
+        outcome = results.get(timeout=3)
+    finally:
+        resume.set()
+        first.join(10)
+    assert first.exitcode == 0 and results.get(timeout=3) == "ok"
+    reader = VectorIndex(path, _Axes())
+    assert reader.search("a")[0] == ("a", 1.0)
+    assert "busy" in outcome
+    if model == "A":
+        retry = VectorIndex(path, _Axes())
+        assert retry.index_units([_make_unit("b", "b")]) == 1
+        assert reader.search("b")[0] == ("b", 1.0)
+        assert reader.search("a")[0] == ("a", 1.0)
+    else:
+        with pytest.raises(RuntimeError, match="rebuild"):
+            VectorIndex(path, _Axes(model)).index_units([_make_unit("b", "b")])
+
+
+def test_publication_interrupted_rollback_and_alignment(tmp_path, monkeypatch):
+    import json
+    import src.retrieval.vector_index as module
+
+    path = str(tmp_path / "news.db")
+    directory = tmp_path / "vector_db"
+    manifest = directory / "manifest.json"
+    writer = VectorIndex(path, _Axes())
+    a, b = _make_unit("a", "a"), _make_unit("b", "b")
+    writer.index_units([a])
+    original = manifest.read_bytes()
+    reader = VectorIndex(path, _Axes())
+    assert reader.search("a")[0] == ("a", 1.)
+    other = directory / "faiss.0.index"
+    other.write_bytes(b"unknown")
+    replace = module._atomic_replace
+
+    def fail(src, dst):
+        if Path(dst) == manifest:
+            raise OSError()
+        replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_atomic_replace", fail)
+        with pytest.raises(OSError):
+            writer.index_units([b])
+    assert manifest.read_bytes() == original and reader.indexed_count() == 1
+    orphans = {p: p.read_bytes() for p in directory.glob("*.index")}
+    assert writer.index_units([b]) == 1 and reader.indexed_count() == 2
+    assert all(p.read_bytes() == data for p, data in orphans.items())
+    manifest.write_bytes(original)
+    assert reader.indexed_count() == 1
+    data = json.loads(original)
+    (directory / data["id_map_file"]).write_text('{"99":"a"}')
+    with pytest.raises(RuntimeError):
+        VectorIndex(path, _Axes()).index_units([b])
+    assert manifest.read_bytes() == original
+
+
+@pytest.mark.parametrize("action", ["search", "index_units", "rebuild"])
+def test_wrong_dimension_does_not_poison_instance(tmp_path, monkeypatch, action):
+    from src.offline_health import InvalidEmbedding
+
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "https://synthetic.invalid")
+    monkeypatch.setenv("EMBEDDING_API_KEY", "fake")
+    monkeypatch.setenv("EMBEDDING_MODEL", "A")
+    values = iter([("A", 2), ("A", 3), ("wrong-model", 2), ("A", 2)])
+
+    def respond(request):
+        model, size = next(values)
+        return httpx.Response(200, json={"model": model, "data": [{"index": 0, "embedding": [1.] * size}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(httpx, "post", client.post)
+        path = str(tmp_path / "news.db")
+        VectorIndex(path, OpenAICompatEmbedding()).index_units([_make_unit("a", "a")])
+        provider = OpenAICompatEmbedding()
+        index = VectorIndex(path, provider)
+        arg = "a" if action == "search" else [_make_unit("b", "b")]
+        for _ in range(2):
+            with pytest.raises(InvalidEmbedding):
+                getattr(index, action)(arg)
+        assert getattr(index, action)(arg)
+        assert provider.dim == 2

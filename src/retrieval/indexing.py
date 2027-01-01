@@ -59,8 +59,7 @@ class KnowledgeIndexBuilder:
 
     def rebuild_vectors(self, vector_index: VectorIndex) -> int:
         """Full rebuild: clear existing vectors and re-embed all KUs."""
-        units = self.knowledge_units.get_all()
-        return vector_index.rebuild(units)
+        return vector_index.rebuild(self.knowledge_units.get_all)
 
 
 def rebuild_knowledge_indexes(

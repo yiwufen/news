@@ -12,6 +12,7 @@ from typing import Any
 
 from src.admin.config import AdminSettings
 from src.admin.schemas import PipelineServiceStatus
+from src.vector_coverage import vector_coverage
 from src.offline_health import Progress, Snapshot, document_progress, failure_marker, readonly
 
 logger = logging.getLogger(__name__)
@@ -126,11 +127,19 @@ def offline_health(settings: AdminSettings, service: PipelineServiceStatus) -> d
             a is not None and b is not None and a < b for a, b in zip(counts, counts[1:])
         ):
             alerts.append("backlog_growing")
+    coverage = vector_coverage(settings.db_path)
+    if coverage.state in ("incomplete", "unverified") and "index" not in alerts:
+        alerts.append("index")
+    if "index" in alerts and state in ("idle", "waiting"):
+        state = "index_incomplete" if coverage.state == "incomplete" else "index_error"
+    if coverage.state == "unknown":
+        alerts.append("coverage_unavailable")
     if "stalled" in alerts and state in ("progressing", "waiting"):
         state = "stalled"
     critical = {"tripped", "stalled", "stopped", "backlog_growing", "fail_fast", "index"}
     return {
         "state": state,
+        "vector_coverage": coverage._asdict(),
         "severity": "error" if critical.intersection(alerts) else "warning" if alerts else "info",
         "alerts": alerts,
         "last_success_at": datetime.fromtimestamp(last, UTC) if last is not None else None,

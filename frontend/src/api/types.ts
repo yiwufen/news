@@ -83,6 +83,7 @@ export interface PipelineStatus {
     state?: string
     severity?: 'info' | 'warning' | 'error'
     alerts?: string[]
+    vector_coverage?: { state: string; missing_units: number | null }
     backlog?: number | null
     oldest_pending_age?: number | null
     last_success_at?: string | null

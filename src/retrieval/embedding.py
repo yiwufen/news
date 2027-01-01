@@ -90,6 +90,9 @@ class OpenAICompatEmbedding:
         if not self._api_key:
             raise ValueError("EMBEDDING_API_KEY (formerly OPENAI_EMBEDDING_API_KEY) not configured")
 
+        if not self._base_url:
+            raise ValueError("EMBEDDING_BASE_URL (formerly OPENAI_EMBEDDING_BASE_URL) not configured")
+
         self._dim: int | None = None
         self._online = online
         self._owns_client = False
@@ -151,12 +154,21 @@ class OpenAICompatEmbedding:
             )
         return vectors
 
+    def expect_dimension(self, dim: int) -> None:
+        """Bind to the index before decoding or caching the first upstream vector."""
+        if self._dim is not None and self._dim != dim:
+            raise InvalidEmbedding()
+        self._dim = dim
+
     def _decode(self, response: httpx.Response, count: int) -> list[list[float]]:
         try:
             body = response.json()
         except (ValueError, RecursionError):
             raise InvalidEmbedding() from None
         data = body.get("data") if isinstance(body, dict) else None
+        # No verified provider aliases. Absent model metadata is allowed.
+        if isinstance(body, dict) and "model" in body and body["model"] != self._model:
+            raise InvalidEmbedding()
         if not isinstance(data, list) or len(data) != count:
             raise InvalidEmbedding()
         ordered: list[list[float]] = [[] for _ in range(count)]

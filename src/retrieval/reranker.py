@@ -251,7 +251,8 @@ def try_create_reranker(*, online: bool = False) -> SiliconFlowReranker | None:
     try:
         return SiliconFlowReranker(online=online)
     except AmbiguousProvider:
-        raise
+        logger.warning("Reranking disabled. Check RERANK_API_KEY and RERANK_BASE_URL together.")
+        return None
     except Exception:
         logger.warning("Reranker creation failed")
         return None

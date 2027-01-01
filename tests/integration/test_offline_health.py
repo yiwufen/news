@@ -417,3 +417,123 @@ def unit_for_index(self, document, **kwargs):
     item.entities = []
     item.summary = "Different example"
     return [item]
+
+
+def test_vector_coverage_survives_restart_and_rollback(admin, monkeypatch):
+    from src.retrieval.vector_index import VectorIndex
+    from src.admin.pipeline_health import offline_health
+    from src.admin.schemas import PipelineServiceStatus
+
+    client, path = admin
+    seed(path, 2)
+    provider = MagicMock(model_name="model-A")
+    provider.embed.side_effect = [[], [[1., 0.]]]
+    index = VectorIndex(str(path), provider)
+    monkeypatch.setattr("src.retrieval.indexing.try_create_vector_index", lambda _: index)
+    monkeypatch.setattr("src.knowledge_extractor.KnowledgeExtractor.extract", unit_for_index)
+    loop(monkeypatch, path)
+    manifest = path.parent / "vector_db" / "manifest.json"
+    partial = manifest.read_bytes()
+    assert index.indexed_count() == 1
+
+    def verify_gap():
+        for info in [client.get(URL).json()["offline"],
+                     offline_health(AdminSettings(db_path=str(path)), PipelineServiceStatus(running=True))]:
+            assert info["backlog"] == 0
+            assert info["vector_coverage"] == {"state": "incomplete", "missing_units": 1}
+            assert "index" in info["alerts"] and info["severity"] == "error"
+
+    verify_gap()
+    loop(monkeypatch, path)
+    verify_gap()
+    monkeypatch.setenv("EMBEDDING_API_KEY", "fake")
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "https://fake.invalid")
+    monkeypatch.setattr("src.retrieval.embedding.OpenAICompatEmbedding", lambda: provider)
+    monkeypatch.setattr(sys, "argv", ["knowledge-cli", "index-vectors", "--db", str(path)])
+    provider.embed.side_effect = None
+    provider.embed.return_value = [[0., 1.]]
+    cli.main()
+    ok = client.get(URL).json()["offline"]
+    assert ok["vector_coverage"] == {"state": "complete", "missing_units": 0}
+    assert "index" not in ok["alerts"]
+    manifest.write_bytes(partial)
+    verify_gap()
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE knowledge_units")
+    unknown = client.get(URL).json()["offline"]
+    assert unknown["vector_coverage"]["state"] == "unknown"
+    assert unknown["severity"] != "info"
+
+
+def test_legacy_preflight_blocks_ingestion_until_explicit_rebuild(admin, monkeypatch):
+    from src.retrieval.vector_index import VectorIndex
+
+    client, path = admin
+    seed(path, 1)
+    pipeline = ContinuousPipeline(db_path=str(path), graph_enabled=False)
+    provider = MagicMock(model_name="model-A")
+    provider.embed.return_value = [[1., 0.]]
+    index = VectorIndex(str(path), provider)
+    units = unit(MagicMock(doc_id="prior"))
+    pipeline.knowledge_units.save_batch(units)
+    index.index_units(units)
+    manifest = path.parent / "vector_db" / "manifest.json"
+    legacy = json.loads(manifest.read_bytes())
+    legacy.pop("embedding_space")
+    manifest.write_text(json.dumps(legacy))
+    monkeypatch.setattr("src.retrieval.indexing.try_create_vector_index", lambda _: index)
+    extract = MagicMock(return_value=[])
+    monkeypatch.setattr("src.knowledge_extractor.KnowledgeExtractor.extract", extract)
+    for _ in range(2):
+        loop(monkeypatch, path)
+        info = client.get(URL).json()["offline"]
+        assert info["severity"] == "error" and info["backlog"] == 1
+        assert info["vector_coverage"]["state"] == "unverified"
+        extract.assert_not_called()
+        assert provider.embed.call_count == 1
+    index.rebuild(units)
+    loop(monkeypatch, path)
+    assert extract.call_count == 1
+    assert client.get(URL).json()["offline"]["severity"] == "info"
+
+
+@pytest.mark.parametrize("invalid", ["0000-01-01", "9999-01-01", "bad"])
+def test_invalid_dates_with_valid_rows(admin, invalid):
+    client, path = admin
+    seed(path, 4)
+    pipeline = ContinuousPipeline(db_path=str(path), graph_enabled=False)
+    pipeline.log_repo.log_batch([dict(doc_id=doc, status="success") for doc in ("d0", "d1")])
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE knowledge_processing_log SET updated_at=? WHERE doc_id='d0'", (invalid,))
+        db.execute("UPDATE news_articles SET created_at=? WHERE doc_id='d2'", (invalid,))
+    info = client.get(URL).json()["offline"]
+    assert info["oldest_pending_age"] is None and info["last_success_at"] is None
+    assert queries.get_processing_summary(str(path))["last_processed_at"] is None
+
+
+def test_single_failed_write_survives_idle_and_recovers_in_same_worker(admin, monkeypatch):
+    from src.offline_health import OfflineMonitor, active_monitor
+    from src.retrieval.vector_index import VectorIndex
+
+    client, path = admin
+    seed(path, 1)
+    provider = MagicMock(model_name="model-A")
+    provider.embed.return_value = []
+    index = VectorIndex(str(path), provider)
+    pipeline = ContinuousPipeline(db_path=str(path), graph_enabled=False, vector_index=index)
+    monkeypatch.setattr("src.knowledge_extractor.KnowledgeExtractor.extract", unit_for_index)
+    token = active_monitor.set(OfflineMonitor(str(path)))
+    try:
+        pipeline.run()
+        pipeline.run()
+        failed = client.get(URL).json()["offline"]
+        assert failed["severity"] == "error" and failed["vector_coverage"]["missing_units"] == 1
+        assert provider.embed.call_count == 1
+        provider.embed.return_value = [[0., 1.]]
+        pipeline.index_builder.rebuild_vectors(index)
+        pipeline.run()
+        fixed = client.get(URL).json()["offline"]
+        assert fixed["vector_coverage"]["state"] == "complete"
+        assert fixed["severity"] == "info" and "index" not in fixed["alerts"]
+    finally:
+        active_monitor.reset(token)

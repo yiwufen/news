@@ -10,6 +10,8 @@ import re
 import sqlite3
 from typing import Any
 
+from src.offline_health import invalid_epoch_sql
+
 
 def _connect(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
@@ -549,11 +551,13 @@ def get_article_time_range(db_path: str) -> dict[str, str | None]:
 
 def get_processing_summary(db_path: str) -> dict[str, Any]:
     with _connect(db_path) as conn:
-        row = conn.execute("""
+        row = conn.execute(f"""
             SELECT count(*) FILTER (WHERE l.status = 'success') AS total_processed,
                    count(*) FILTER (WHERE l.status = 'failed') AS total_failed,
                    count(*) FILTER (WHERE l.status = 'pending') AS total_pending,
-                   max(datetime(l.updated_at)) FILTER (WHERE l.status = 'success') AS last_processed_at
+                   CASE WHEN count(*) FILTER (WHERE l.status = 'success'
+                            AND {invalid_epoch_sql("unixepoch(l.updated_at)")}) = 0
+                        THEN max(datetime(l.updated_at)) FILTER (WHERE l.status = 'success') END AS last_processed_at
               FROM news_articles a JOIN knowledge_processing_log l ON l.doc_id = a.doc_id
         """).fetchone()
         return dict(row)
