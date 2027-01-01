@@ -66,9 +66,12 @@ fi
 REQUESTED_TAG="${IMAGE_TAG:-}"
 
 # Load env vars into shell so ${NEO4J_PASSWORD} interpolation works
+SELECTED_ENV_FILE="$(realpath -- "${ENV_FILE}")"
 set -a
-source "${ENV_FILE}"
+source "${SELECTED_ENV_FILE}"
 set +a
+# Compose interpolation and service env_file must use the same absolute file.
+export ENV_FILE="${SELECTED_ENV_FILE}"
 export KNOWLEDGE_DIR="${KNOWLEDGE_DIR:-$(dirname "${ENV_FILE}")}"
 export DOMAIN
 IMAGE_TAG="${REQUESTED_TAG:-${IMAGE_TAG:-master}}"

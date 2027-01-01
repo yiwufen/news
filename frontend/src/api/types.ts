@@ -78,7 +78,19 @@ export interface PipelineServiceStatus {
 
 export interface PipelineStatus {
   fetch: PipelineServiceStatus
-  offline: PipelineServiceStatus
+  offline: PipelineServiceStatus & {
+    state?: string
+    severity?: 'info' | 'warning' | 'error'
+    alerts?: string[]
+    backlog?: number | null
+    oldest_pending_age?: number | null
+    last_success_at?: string | null
+    units_per_run?: number | null
+    recent_runs?: { units: number; documents: number; finished_at: string }[]
+    heartbeat_at?: string | null
+    circuit_breaker?: { tripped: boolean; consecutive_failures: number; last_reason: string | null } | null
+    dependencies?: Record<string, { status: string; observed_at: string }>
+  }
   mode: string
 }
 

@@ -1,3 +1,4 @@
+import PipelineHealth from '../components/PipelineHealth'
 import { useEffect, useState } from 'react'
 import { Row, Col, Card, Statistic, Spin, Typography, Tag, Space } from 'antd'
 import {
@@ -7,24 +8,25 @@ import {
   ReadOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
-  SyncOutlined,
-  PauseCircleOutlined,
 } from '@ant-design/icons'
 import { fetchDashboardStats } from '../api/dashboard'
-import { fetchPipelineStatus, fetchContainerStatuses } from '../api/processing'
-import type { DashboardStats, PipelineStatus, ContainerStatus } from '../api/types'
+import { fetchContainerStatuses } from '../api/processing'
+import type { DashboardStats, ContainerStatus } from '../api/types'
 
 export default function Dashboard() {
+  return <><PipelineHealth /><DashboardContent /></>
+}
+
+function DashboardContent() {
   const [stats, setStats] = useState<DashboardStats | null>(null)
-  const [pipeline, setPipeline] = useState<PipelineStatus | null>(null)
   const [containers, setContainers] = useState<ContainerStatus[]>([])
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
     fetchDashboardStats()
       .then(setStats)
+      .catch(() => setStats(null))
       .finally(() => setLoading(false))
-    fetchPipelineStatus().then(setPipeline).catch(() => {})
     fetchContainerStatuses().then(setContainers).catch(() => {})
   }, [])
 
@@ -103,7 +105,7 @@ export default function Dashboard() {
                 valueStyle={{ color: '#cf1322' }}
               />
               <Typography.Text type="secondary">
-                Last processed: {stats.processing.last_processed_at || 'N/A'}
+                Last success (UTC): {stats.processing.last_processed_at || 'N/A'}
               </Typography.Text>
             </Space>
           </Card>
@@ -111,44 +113,7 @@ export default function Dashboard() {
       </Row>
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
-        <Col span={12}>
-          <Card title="Pipeline Status">
-            <Space direction="vertical" style={{ width: '100%' }}>
-              <Space>
-                {pipeline?.fetch.running
-                  ? <SyncOutlined spin style={{ color: '#1890ff' }} />
-                  : <PauseCircleOutlined style={{ color: '#8c8c8c' }} />}
-                <Typography.Text strong>Fetch:</Typography.Text>
-                <Tag color={pipeline?.fetch.running ? 'green' : 'default'}>
-                  {pipeline?.fetch.running ? 'Running' : 'Stopped'}
-                </Tag>
-                {pipeline?.fetch.started_at && (
-                  <Typography.Text type="secondary">
-                    since {new Date(pipeline.fetch.started_at).toLocaleString()}
-                  </Typography.Text>
-                )}
-              </Space>
-              <Space>
-                {pipeline?.offline.running
-                  ? <SyncOutlined spin style={{ color: '#1890ff' }} />
-                  : <PauseCircleOutlined style={{ color: '#8c8c8c' }} />}
-                <Typography.Text strong>Offline:</Typography.Text>
-                <Tag color={pipeline?.offline.running ? 'green' : 'default'}>
-                  {pipeline?.offline.running ? 'Running' : 'Stopped'}
-                </Tag>
-                {pipeline?.offline.started_at && (
-                  <Typography.Text type="secondary">
-                    since {new Date(pipeline.offline.started_at).toLocaleString()}
-                  </Typography.Text>
-                )}
-              </Space>
-              {pipeline?.mode && (
-                <Typography.Text type="secondary">Detection mode: {pipeline.mode}</Typography.Text>
-              )}
-            </Space>
-          </Card>
-        </Col>
-        <Col span={12}>
+        <Col span={24}>
           <Card title="Container Status">
             <Space direction="vertical" style={{ width: '100%' }}>
               {containers.map((c) => (

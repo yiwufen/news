@@ -3,9 +3,9 @@
 Uses the SiliconFlow rerank API (dedicated /rerank endpoint, NOT the
 OpenAI-compatible chat interface), configured via environment variables:
 
-  SILICONFLOW_API_KEY        (required)
-  SILICONFLOW_BASE_URL       default https://api.siliconflow.cn/v1
-  SILICONFLOW_RERANK_MODEL   default BAAI/bge-reranker-v2-m3
+  RERANK_API_KEY        (required)
+  RERANK_BASE_URL       default https://api.siliconflow.cn/v1
+  RERANK_MODEL          default BAAI/bge-reranker-v2-m3
 """
 
 from __future__ import annotations
@@ -17,6 +17,8 @@ import weakref
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import httpx
+
+from src.provider_env import provider_env
 
 if TYPE_CHECKING:
     from src.retrieval.resilience import OnlineCircuitBreaker
@@ -58,16 +60,12 @@ class SiliconFlowReranker:
         circuit_breaker: OnlineCircuitBreaker | None = None,
         read_timeout: float = ONLINE_READ_TIMEOUT,
     ) -> None:
-        self._base_url = (
-            os.environ.get("SILICONFLOW_BASE_URL") or DEFAULT_BASE_URL
-        ).rstrip("/")
-        self._api_key = os.environ.get("SILICONFLOW_API_KEY", "")
-        self._model = os.environ.get(
-            "SILICONFLOW_RERANK_MODEL", DEFAULT_RERANK_MODEL
-        )
+        self._base_url = provider_env("RERANK_BASE_URL", "SILICONFLOW_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
+        self._api_key = provider_env("RERANK_API_KEY", "SILICONFLOW_API_KEY")
+        self._model = provider_env("RERANK_MODEL", "SILICONFLOW_RERANK_MODEL", DEFAULT_RERANK_MODEL)
 
         if not self._api_key:
-            raise ValueError("SILICONFLOW_API_KEY not configured")
+            raise ValueError("RERANK_API_KEY (formerly SILICONFLOW_API_KEY) not configured")
 
         self._online = online
         self._owns_client = False
@@ -248,7 +246,7 @@ def try_create_reranker(*, online: bool = False) -> SiliconFlowReranker | None:
     """
     if os.environ.get("KNOWLEDGE_RERANK_DISABLED", "") == "1":
         return None
-    if not os.environ.get("SILICONFLOW_API_KEY"):
+    if not (os.getenv("RERANK_API_KEY", "").strip() or os.getenv("SILICONFLOW_API_KEY", "").strip()):
         return None
     try:
         return SiliconFlowReranker(online=online)

@@ -1,20 +1,22 @@
 """Embedding provider for dense retrieval.
 
 Uses OpenAI-compatible API configured via environment variables:
-  OPENAI_EMBEDDING_BASE_URL
-  OPENAI_EMBEDDING_API_KEY
-  OPENAI_EMBEDDING_MODEL
+  EMBEDDING_BASE_URL
+  EMBEDDING_API_KEY
+  EMBEDDING_MODEL
 """
 
 from __future__ import annotations
 
 import logging
-import os
 import time
 import weakref
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import httpx
+
+from src.offline_health import category, observe
+from src.provider_env import provider_env
 
 if TYPE_CHECKING:
     from src.retrieval.resilience import OnlineCircuitBreaker
@@ -66,16 +68,12 @@ class OpenAICompatEmbedding:
         circuit_breaker: OnlineCircuitBreaker | None = None,
         read_timeout: float = ONLINE_READ_TIMEOUT,
     ) -> None:
-        self._base_url = (
-            os.environ.get("OPENAI_EMBEDDING_BASE_URL") or ""
-        ).rstrip("/")
-        self._api_key = os.environ.get("OPENAI_EMBEDDING_API_KEY", "")
-        self._model = os.environ.get(
-            "OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"
-        )
+        self._base_url = provider_env("EMBEDDING_BASE_URL", "OPENAI_EMBEDDING_BASE_URL").rstrip("/")
+        self._api_key = provider_env("EMBEDDING_API_KEY", "OPENAI_EMBEDDING_API_KEY")
+        self._model = provider_env("EMBEDDING_MODEL", "OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
 
         if not self._api_key:
-            raise ValueError("OPENAI_EMBEDDING_API_KEY not configured")
+            raise ValueError("EMBEDDING_API_KEY (formerly OPENAI_EMBEDDING_API_KEY) not configured")
 
         self._dim: int | None = None
         self._online = online
@@ -244,8 +242,10 @@ class OpenAICompatEmbedding:
                 ]
                 if self._dim is None and vectors:
                     self._dim = len(vectors[0])
+                observe("embedding", "ok")
                 return vectors
             except (httpx.HTTPError, KeyError) as exc:
+                observe("embedding", category(exc))
                 last_exc = exc
                 if (
                     isinstance(exc, httpx.HTTPStatusError)
@@ -274,7 +274,7 @@ class OpenAICompatEmbedding:
                     "Embedding attempt %d/%d failed: %s — retrying in %.1fs",
                     attempts,
                     retries,
-                    exc,
+                    category(exc),
                     delay,
                 )
                 time.sleep(delay)

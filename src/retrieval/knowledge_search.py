@@ -104,7 +104,7 @@ class KnowledgeSearcher:
             self.clusters,
             knowledge_units=self.units,
         )
-        # Reranker: injected for tests, auto-created from SILICONFLOW_* env.
+        # Reranker: injected for tests, auto-created from RERANK_* env.
         # None (unset config / KNOWLEDGE_RERANK_DISABLED=1) is a supported
         # degraded mode — weighted-fusion ordering is used, with an explicit
         # warning surfaced per query (no silent degradation).

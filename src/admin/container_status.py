@@ -69,7 +69,12 @@ def _docker_pipeline_status() -> PipelineStatus:
             result["fetch"] = PipelineServiceStatus(
                 running=True, started_at=started_at, command=["_run_fetch"],
             )
-        elif "_run_offline" in cmd:
+        elif "_run_offline" in cmd and "--once" not in cmd.split():
+            # Match the newest continuous worker even when Docker returns
+            # older containers last or a one-off backfill is running.
+            previous = result["offline"].started_at
+            if previous and (not started_at or previous >= started_at):
+                continue
             result["offline"] = PipelineServiceStatus(
                 running=True, started_at=started_at, command=["_run_offline"],
             )
@@ -78,7 +83,7 @@ def _docker_pipeline_status() -> PipelineStatus:
 
 
 def _pidfile_pipeline_status() -> PipelineStatus:
-    from src.process_manager import SERVICES, is_process_alive, read_pid, remove_pid
+    from src.process_manager import SERVICES, is_process_alive, read_pid
 
     result = {}
     for svc in SERVICES:
@@ -91,8 +96,6 @@ def _pidfile_pipeline_status() -> PipelineStatus:
                 command=info.get("command"),
             )
         else:
-            if info:
-                remove_pid(svc)
             result[svc] = PipelineServiceStatus(running=False)
 
     return PipelineStatus(**result)

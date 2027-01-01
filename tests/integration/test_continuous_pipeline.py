@@ -398,7 +398,7 @@ def test_index_failure_does_not_make_persisted_documents_retryable(tmp_path) -> 
     first = pipeline.run()
     second = pipeline.run()
 
-    assert any("embedding API unavailable" in err for err in first.errors)
+    assert any("index failed: failure" in err for err in first.errors)
     assert second.knowledge_units_extracted == 0
 
     connection = sqlite3.connect(db_path)
@@ -410,8 +410,8 @@ def test_index_failure_does_not_make_persisted_documents_retryable(tmp_path) -> 
         connection.close()
 
     assert [(row[0], row[1], row[2]) for row in log_rows] == [
-        ("doc-1", "success", "index failed: embedding API unavailable"),
-        ("doc-2", "success", "index failed: embedding API unavailable"),
+        ("doc-1", "success", "index failed: failure"),
+        ("doc-2", "success", "index failed: failure"),
     ]
 
 

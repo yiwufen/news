@@ -11,6 +11,8 @@ from functools import lru_cache
 from pydantic import Field
 from pydantic_settings import BaseSettings
 
+from src.provider_env import resolve
+
 
 class LLMConfig(BaseSettings):
     """LLM 模型配置。
@@ -20,7 +22,9 @@ class LLMConfig(BaseSettings):
     """
 
     # 全局 API 配置
-    api_key: str = Field(default="", alias="ANTHROPIC_API_KEY")
+    api_key: str = Field(default="", alias="ANTHROPIC_API_KEY", repr=False)
+    offline_api_key: str = Field(default="", alias="OFFLINE_LLM_API_KEY", repr=False, exclude=True)
+    offline_base_url: str | None = Field(default=None, alias="OFFLINE_LLM_BASE_URL", exclude=True)
     base_url: str | None = Field(default=None, alias="ANTHROPIC_API_BASE_URL")
 
     # 全局模型配置（默认值，离线未单独配置时回退到此）
@@ -34,7 +38,13 @@ class LLMConfig(BaseSettings):
     model_config = {
         "env_file": ".env",
         "extra": "ignore",
+        "env_ignore_empty": True,
+        "hide_input_in_errors": True,
     }
+
+    def model_post_init(self, context: object) -> None:
+        self.api_key = resolve("OFFLINE_LLM_API_KEY", self.offline_api_key, "ANTHROPIC_API_KEY", self.api_key)
+        self.base_url = resolve("OFFLINE_LLM_BASE_URL", self.offline_base_url, "ANTHROPIC_API_BASE_URL", self.base_url) or None
 
     def get_offline_model(self) -> str:
         """获取离线处理使用的模型名称。"""

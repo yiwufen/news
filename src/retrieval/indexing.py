@@ -43,7 +43,7 @@ class KnowledgeIndexBuilder:
                 logger.info("Stage 5: embedded %d knowledge units", count)
             return count
         except Exception:
-            logger.warning("Vector indexing failed (non-blocking)", exc_info=True)
+            logger.warning("Vector indexing failed (non-blocking)")
             return 0
 
     def rebuild_all(self) -> int:

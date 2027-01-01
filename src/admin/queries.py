@@ -530,18 +530,14 @@ def get_article_time_range(db_path: str) -> dict[str, str | None]:
 
 def get_processing_summary(db_path: str) -> dict[str, Any]:
     with _connect(db_path) as conn:
-        total = conn.execute("SELECT COUNT(*) AS cnt FROM knowledge_processing_log WHERE status = 'processed'").fetchone()["cnt"]
-        failed = conn.execute("SELECT COUNT(*) AS cnt FROM knowledge_processing_log WHERE status = 'failed'").fetchone()["cnt"]
-        pending = conn.execute("SELECT COUNT(*) AS cnt FROM knowledge_processing_log WHERE status = 'pending'").fetchone()["cnt"]
-        last = conn.execute(
-            "SELECT updated_at FROM knowledge_processing_log WHERE status = 'processed' ORDER BY updated_at DESC LIMIT 1"
-        ).fetchone()
-        return {
-            "total_processed": total,
-            "total_failed": failed,
-            "total_pending": pending,
-            "last_processed_at": last["updated_at"] if last else None,
-        }
+        row = conn.execute("""
+            SELECT count(*) FILTER (WHERE l.status = 'success') AS total_processed,
+                   count(*) FILTER (WHERE l.status = 'failed') AS total_failed,
+                   count(*) FILTER (WHERE l.status = 'pending') AS total_pending,
+                   max(datetime(l.updated_at)) FILTER (WHERE l.status = 'success') AS last_processed_at
+              FROM news_articles a JOIN knowledge_processing_log l ON l.doc_id = a.doc_id
+        """).fetchone()
+        return dict(row)
 
 
 # ---------------------------------------------------------------------------
