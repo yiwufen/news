@@ -1,10 +1,11 @@
+import PipelineHealth from '../components/PipelineHealth'
+import { ReloadOutlined } from '@ant-design/icons'
 import { useEffect, useState, useCallback } from 'react'
-import { Table, Tag, Alert, Space, Typography, Button, message } from 'antd'
-import { SyncOutlined, ReloadOutlined } from '@ant-design/icons'
+import { Table, Tag, Button, message } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
-import { fetchProcessingLog, fetchPipelineStatus } from '../api/processing'
+import { fetchProcessingLog } from '../api/processing'
 import { reprocessDocument } from '../api/reprocessing'
-import type { ProcessingLogEntry, PipelineStatus } from '../api/types'
+import type { ProcessingLogEntry } from '../api/types'
 
 const statusColors: Record<string, string> = {
   processed: 'green',
@@ -21,7 +22,6 @@ export default function Processing() {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [loading, setLoading] = useState(false)
-  const [pipeline, setPipeline] = useState<PipelineStatus | null>(null)
   const [reprocessing, setReprocessing] = useState<Set<string>>(new Set())
 
   const loadData = useCallback(async () => {
@@ -36,7 +36,6 @@ export default function Processing() {
   }, [page, pageSize])
 
   useEffect(() => { loadData() }, [loadData])
-  useEffect(() => { fetchPipelineStatus().then(setPipeline).catch(() => {}) }, [])
 
   const handleReprocess = async (docId: string) => {
     setReprocessing((prev) => new Set(prev).add(docId))
@@ -82,26 +81,7 @@ export default function Processing() {
 
   return (
     <div>
-      {pipeline && (
-        <Alert
-          type={pipeline.offline.running ? 'info' : 'warning'}
-          message={
-            <Space>
-              <Typography.Text strong>Fetch:</Typography.Text>
-              <Tag color={pipeline.fetch.running ? 'green' : 'default'}>
-                {pipeline.fetch.running ? <><SyncOutlined spin /> Running</> : 'Stopped'}
-              </Tag>
-              <Typography.Text strong>Offline:</Typography.Text>
-              <Tag color={pipeline.offline.running ? 'green' : 'default'}>
-                {pipeline.offline.running ? <><SyncOutlined spin /> Running</> : 'Stopped'}
-              </Tag>
-              <Typography.Text type="secondary">mode: {pipeline.mode}</Typography.Text>
-            </Space>
-          }
-          style={{ marginBottom: 16 }}
-          showIcon
-        />
-      )}
+      <PipelineHealth />
       <Table<ProcessingLogEntry>
         columns={columns}
         dataSource={data}

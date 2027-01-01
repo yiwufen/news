@@ -6,6 +6,7 @@ falls back to local PID files (local dev without Docker).
 
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Any
@@ -43,42 +44,55 @@ def get_mode() -> str:
 
 
 def _docker_pipeline_status() -> PipelineStatus:
+    result = {role: PipelineServiceStatus(running=False) for role in ("fetch", "offline")}
     try:
         with _create_docker_client() as client:
             resp = client.get("/containers/json", params={"all": "true"})
             resp.raise_for_status()
-            containers = resp.json()
-    except (httpx.HTTPError, OSError):
+            for c in resp.json():
+                if c.get("State") != "running":
+                    continue
+                command = c.get("Command", "").split()
+                if "_run_fetch" in command:
+                    role = "fetch"
+                elif "_run_offline" in command and "--once" not in command:
+                    role = "offline"
+                else:
+                    continue
+                try:
+                    # Created is immutable across restarts. Only StartedAt
+                    # identifies the current lifetime of a running container.
+                    detail = client.get(f"/containers/{c['Id']}/json")
+                    detail.raise_for_status()
+                    state = detail.json()["State"]
+                    if not state["Running"]:
+                        continue
+                    start = datetime.fromisoformat(state["StartedAt"])
+                    if start.tzinfo is None:
+                        raise ValueError("Missing Docker timezone")
+                    started_at = start.astimezone(timezone.utc).isoformat()
+                except (httpx.HTTPError, OSError, KeyError, TypeError, ValueError):
+                    logging.getLogger(__name__).warning("Pipeline container inspection unavailable")
+                    result[role] = PipelineServiceStatus(running=True, detection_available=False,
+                                                        command=[f"_run_{role}"])
+                    continue
+                previous = result[role]
+                if previous.detection_available and (not previous.started_at or previous.started_at < started_at):
+                    result[role] = PipelineServiceStatus(
+                        running=True, started_at=started_at, command=[f"_run_{role}"],
+                    )
+    except (httpx.HTTPError, OSError, TypeError, ValueError, AttributeError):
+        logging.getLogger(__name__).warning("Docker pipeline detection unavailable")
         return PipelineStatus(
-            fetch=PipelineServiceStatus(running=False),
-            offline=PipelineServiceStatus(running=False),
+            fetch=PipelineServiceStatus(running=False, detection_available=False),
+            offline=PipelineServiceStatus(running=False, detection_available=False),
         )
-
-    result = {
-        "fetch": PipelineServiceStatus(running=False),
-        "offline": PipelineServiceStatus(running=False),
-    }
-
-    for c in containers:
-        if c.get("State") != "running":
-            continue
-        cmd = c.get("Command", "")
-        started_at = _parse_docker_timestamp(c.get("Created"))
-
-        if "_run_fetch" in cmd:
-            result["fetch"] = PipelineServiceStatus(
-                running=True, started_at=started_at, command=["_run_fetch"],
-            )
-        elif "_run_offline" in cmd:
-            result["offline"] = PipelineServiceStatus(
-                running=True, started_at=started_at, command=["_run_offline"],
-            )
 
     return PipelineStatus(**result)
 
 
 def _pidfile_pipeline_status() -> PipelineStatus:
-    from src.process_manager import SERVICES, is_process_alive, read_pid, remove_pid
+    from src.process_manager import SERVICES, is_process_alive, read_pid
 
     result = {}
     for svc in SERVICES:
@@ -91,8 +105,6 @@ def _pidfile_pipeline_status() -> PipelineStatus:
                 command=info.get("command"),
             )
         else:
-            if info:
-                remove_pid(svc)
             result[svc] = PipelineServiceStatus(running=False)
 
     return PipelineStatus(**result)

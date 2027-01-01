@@ -7,6 +7,9 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from src.offline_health import observe
+from src.provider_env import AmbiguousProvider
+
 if TYPE_CHECKING:
     from src.knowledge_base import KnowledgeUnit, KnowledgeUnitRepository
     from src.retrieval.vector_index import VectorIndex
@@ -37,14 +40,13 @@ class KnowledgeIndexBuilder:
         """
         if self._vector_index is None:
             return 0
-        try:
-            count = self._vector_index.index_units(units)
-            if count > 0:
-                logger.info("Stage 5: embedded %d knowledge units", count)
-            return count
-        except Exception:
-            logger.warning("Vector indexing failed (non-blocking)", exc_info=True)
-            return 0
+        # ContinuousPipeline records index errors separately from document
+        # success. Swallowing one here would look like a successful no-op.
+        count = self._vector_index.index_units(units)
+        if count > 0:
+            observe("index", "ok")
+            logger.info("Stage 5: embedded %d knowledge units", count)
+        return count
 
     def rebuild_all(self) -> int:
         """Rebuild FTS index from all persisted KnowledgeUnit rows."""
@@ -57,8 +59,7 @@ class KnowledgeIndexBuilder:
 
     def rebuild_vectors(self, vector_index: VectorIndex) -> int:
         """Full rebuild: clear existing vectors and re-embed all KUs."""
-        units = self.knowledge_units.get_all()
-        return vector_index.rebuild(units)
+        return vector_index.rebuild(self.knowledge_units.get_all)
 
 
 def rebuild_knowledge_indexes(
@@ -115,6 +116,8 @@ def try_create_vector_index(db_path: str = "data/news.db") -> "VectorIndex | Non
 
         provider = OpenAICompatEmbedding()
         return VectorIndex(db_path, provider)
+    except AmbiguousProvider:
+        raise
     except Exception:
         logger.info("Vector indexing disabled (no embedding config)")
         return None

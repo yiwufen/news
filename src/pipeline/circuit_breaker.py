@@ -7,12 +7,13 @@ swallowed and the entity resolver keeps creating "half-baked" entities
 (canonical name only, no aliases/description), which downstream documents fail
 to match — the documented root cause of the 2026-05 duplicate-entity outbreak.
 
-The breaker is purely in-memory: state resets when the pipeline process
-restarts. That is sufficient to stop a cascading outage; sustained recovery is
-signalled by restarting the ingestion loop after the API is healthy again.
+The breaker is process-local. The CLI publishes a read-only snapshot for
+Admin. Repair the dependency before restarting the ingestion loop.
 """
 
 from __future__ import annotations
+
+from src.offline_health import BreakerState, Role, Status
 
 
 class CircuitOpenError(RuntimeError):
@@ -27,7 +28,7 @@ class CircuitOpenError(RuntimeError):
 class CircuitBreaker:
     """Consecutive-failure circuit breaker.
 
-    Tracks how many entity-enhancement calls have failed in a row. Once the
+    Tracks how many document enhancement sequences have failed in a row. Once the
     count reaches ``failure_threshold`` the breaker trips and ``check`` raises
     :class:`CircuitOpenError`. A single success resets the counter, so
     transient blips do not trip the breaker while a genuine outage does.
@@ -36,6 +37,7 @@ class CircuitBreaker:
     def __init__(self, failure_threshold: int = 5) -> None:
         if failure_threshold < 1:
             raise ValueError("failure_threshold must be >= 1")
+        self._last_reason: str | None = None
         self._failure_threshold = failure_threshold
         self._consecutive_failures = 0
         self._tripped = False
@@ -48,8 +50,13 @@ class CircuitBreaker:
     def is_tripped(self) -> bool:
         return self._tripped
 
-    def record_failure(self, reason: str = "") -> None:
+    def snapshot(self) -> BreakerState:
+        return BreakerState(self._tripped, self._consecutive_failures, self._last_reason)
+
+    def record_failure(self, reason: str = "", *, role: Role = "embedding", status: Status = "failure") -> None:
         """Record one enhancement failure; trip when the threshold is reached."""
+        # The legacy free-text reason can contain provider payloads.
+        self._last_reason = f"{role}:{status}"
         self._consecutive_failures += 1
         if self._consecutive_failures >= self._failure_threshold and not self._tripped:
             self._tripped = True
@@ -58,6 +65,7 @@ class CircuitBreaker:
         """Record one enhancement success; reset the failure counter."""
         self._consecutive_failures = 0
         self._tripped = False
+        self._last_reason = None
 
     def check(self) -> None:
         """Raise :class:`CircuitOpenError` if the breaker has tripped."""

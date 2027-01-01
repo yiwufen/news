@@ -136,10 +136,9 @@ class TestFailFastEnhancement:
         resolver, cache = _make_resolver(
             description_generator=gen, tmp_path=tmp_path
         )
-        # generate() now raises directly (no try/except swallowing it into a
-        # warning + None). The failure propagates instead of silently degrading.
-        with pytest.raises(RuntimeError, match="quota exhausted"):
+        with pytest.raises(EntityEnhancementError, match="LLM enhancement failed") as error:
             resolver.resolve_units_with_cache([_make_unit()], cache, persist=False)
+        assert str(error.value.__cause__) == "LLM quota exhausted"
 
     def test_alias_failure_raises(self, tmp_path) -> None:
         gen = MagicMock()
@@ -147,8 +146,9 @@ class TestFailFastEnhancement:
         resolver, cache = _make_resolver(
             alias_generator=gen, tmp_path=tmp_path
         )
-        with pytest.raises(RuntimeError, match="alias API down"):
+        with pytest.raises(EntityEnhancementError, match="LLM enhancement failed") as error:
             resolver.resolve_units_with_cache([_make_unit()], cache, persist=False)
+        assert str(error.value.__cause__) == "alias API down"
 
     def test_embedding_failure_raises_during_disambiguation(self, tmp_path) -> None:
         # Two entities with the same normalized name force multi-candidate

@@ -19,8 +19,9 @@ After=docker.service
 
 [Service]
 Type=simple
+Environment=ENV_FILE=/home/deployer/knowledge/.env
 WorkingDirectory=/home/deployer/knowledge/repo
-ExecStart=/usr/bin/docker compose --env-file /home/deployer/knowledge/.env run --rm mcp python -m src.cli _run_fetch
+ExecStart=/bin/bash deploy/compose.sh run --rm mcp python -m src.cli _run_fetch
 Restart=always
 RestartSec=30
 StandardOutput=journal

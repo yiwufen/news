@@ -14,6 +14,7 @@ from anthropic.types import Message, ToolUseBlock
 
 from src.entity_context_filter import EntityContext, build_entity_context_section
 from src.knowledge_base import KnowledgeUnit, RawDocument
+from src.offline_health import category
 from src.llm import create_offline_llm_client, get_offline_max_tokens
 from src.time_normalization import TimeNormalizationContext, TimeNormalizer
 
@@ -405,9 +406,9 @@ class KnowledgeExtractor:
             logger.info(f"Extracted {len(units)} KnowledgeUnits from {document.doc_id}")
             return units
         except Exception as exc:
-            logger.error(f"Failed to extract from {document.doc_id}: {exc}")
+            logger.error(f"Failed to extract from {document.doc_id}: {category(exc)}")
             raise RuntimeError(
-                f"KnowledgeUnit extraction failed for {document.doc_id}: {exc}"
+                f"KnowledgeUnit extraction failed for {document.doc_id}: {category(exc)}"
             ) from exc
 
     def extract_batch(
@@ -453,7 +454,7 @@ class KnowledgeExtractor:
                 last_error = e
                 if attempt < self.max_retries:
                     logger.warning(
-                        f"LLM format error for {document.doc_id} (attempt {attempt + 1}/{self.max_retries + 1}): {e}"
+                        f"LLM format error for {document.doc_id} (attempt {attempt + 1}/{self.max_retries + 1})"
                     )
                     time.sleep(0.5 * (attempt + 1))  # 递增延迟
                 else:

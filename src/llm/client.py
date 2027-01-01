@@ -37,7 +37,7 @@ def _create_client(model: str) -> tuple[Anthropic, str]:
     config = get_llm_config()
 
     if not config.api_key:
-        raise ValueError("ANTHROPIC_API_KEY 环境变量未设置")
+        raise ValueError("OFFLINE_LLM_API_KEY (formerly ANTHROPIC_API_KEY) not configured")
 
     client = Anthropic(api_key=config.api_key, base_url=config.base_url)
     return client, model

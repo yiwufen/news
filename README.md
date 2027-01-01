@@ -257,8 +257,9 @@ uv sync
 
 # Configure
 cp .env.example .env
-# Required: ANTHROPIC_API_KEY
-# Optional: NEO4J_PASSWORD, OPENAI_EMBEDDING_API_KEY, OPENAI_EMBEDDING_BASE_URL
+# Required: OFFLINE_LLM_API_KEY (legacy ANTHROPIC_API_KEY supported)
+# Optional: NEO4J_PASSWORD, EMBEDDING_API_KEY, EMBEDDING_BASE_URL
+# See deploy/README.md for provider aliases and offline pipeline monitoring.
 
 # Run tests
 uv run pytest

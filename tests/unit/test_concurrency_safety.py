@@ -122,11 +122,13 @@ def test_vector_index_reload_on_mtime_change(tmp_path, monkeypatch):
     idx_dir.mkdir(parents=True, exist_ok=True)
     index_file = idx_dir / "faiss.index"
     index_file.write_bytes(b"v1")
-    (idx_dir / "id_map.json").write_text("{}", encoding="utf-8")
+    (idx_dir / "id_map.json").write_text('{"0":"unit"}', encoding="utf-8")
 
-    fake_index = mock.MagicMock()
-    fake_index.ntotal = 1
-    fake_index.d = 8
+    import faiss
+    import numpy as np
+
+    fake_index = faiss.IndexIDMap(faiss.IndexFlatIP(8))
+    fake_index.add_with_ids(np.ones((1, 8), dtype="float32"), np.array([0], dtype="int64"))  # type: ignore[call-arg]
     reads = {"n": 0}
 
     def fake_read_index(_path):
