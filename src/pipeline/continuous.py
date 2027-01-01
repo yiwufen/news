@@ -32,8 +32,9 @@ from src.knowledge_base import (
 )
 from src.knowledge_extractor import KnowledgeExtractor
 from src.knowledge_graph_sync import KnowledgeGraphSync
-from src.offline_health import BreakerState, active_monitor, category, observe
+from src.offline_health import TRIP_THRESHOLD, BreakerState, active_monitor, category, observe
 from src.pipeline.circuit_breaker import CircuitBreaker, CircuitOpenError
+from src.provider_env import AmbiguousProvider
 from src.retrieval.indexing import KnowledgeIndexBuilder
 
 logger = logging.getLogger(__name__)
@@ -133,7 +134,7 @@ class ContinuousPipeline:
         # consecutive enhancement-API failures (e.g. offline-LLM quota
         # exhausted) to stop a cascading outage from producing half-baked,
         # unmatchable entities — the 2026-05 duplicate-entity root cause.
-        self._circuit_breaker = CircuitBreaker(failure_threshold=5)
+        self._circuit_breaker = CircuitBreaker(failure_threshold=TRIP_THRESHOLD)
         self._master_index = (
             master_index
             if master_index is not None
@@ -166,6 +167,8 @@ class ContinuousPipeline:
         try:
             from src.retrieval.embedding import OpenAICompatEmbedding
             return OpenAICompatEmbedding()
+        except AmbiguousProvider:
+            raise
         except Exception:
             logger.info("Entity disambiguation disabled (no embedding config)")
             return None
@@ -660,7 +663,11 @@ class ContinuousPipeline:
             try:
                 self.index_builder.build_for_units(clustered_units)
             except Exception as exc:
-                indexing_error = f"index failed: {category(exc)}"
+                reason = category(exc)
+                observe("index", reason)
+                indexing_error = f"index failed: {reason}"
+                if reason == "rebuild_required":
+                    indexing_error += ". Verify the model and run knowledge-cli index-vectors --rebuild"
                 logger.error("[%s] %s", document.doc_id, indexing_error)
 
         # 确定最终状态

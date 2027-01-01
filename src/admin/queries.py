@@ -6,6 +6,7 @@ Detail endpoints load the full `payload` JSON column.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Any
 
@@ -247,6 +248,24 @@ def paginated_articles(
         return total, [dict(r) for r in rows]
 
 
+def _safe_processing_error(message: str | None) -> str | None:
+    """Old rows may contain complete HTTP errors. Only return known labels."""
+    if message is None:
+        return None
+    if not isinstance(message, str):
+        return "processing failed"
+    message = message[:2048].lower()
+    stage = next((s for s in ("extract", "entity enhancement", "resolve", "cluster", "save", "index")
+                  if message.startswith(s)), "processing")
+    reason = re.search(r"(?:embedding:|llm:)?(?:auth_40[13]|quota_429|malformed|rebuild_required|upstream|failure)", message)
+    if reason:
+        return f"{stage} failed: {reason[0]}"
+    code = re.search(r"\b(401|403|429)\b", message)
+    if code:
+        return f"{stage} failed: " + ("quota_429" if code[0] == "429" else "auth_" + code[0])
+    return f"{stage} failed"
+
+
 def paginated_processing_log(
     db_path: str,
     page: int,
@@ -266,7 +285,7 @@ def paginated_processing_log(
             """,
             [page_size, offset],
         ).fetchall()
-        return total, [dict(r) for r in rows]
+        return total, [{**dict(r), "error_message": _safe_processing_error(r["error_message"])} for r in rows]
 
 
 # ---------------------------------------------------------------------------

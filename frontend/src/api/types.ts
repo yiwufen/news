@@ -70,6 +70,7 @@ export interface ProcessingLogEntry {
 }
 
 export interface PipelineServiceStatus {
+  detection_available?: boolean
   running: boolean
   pid: number | null
   started_at: string | null

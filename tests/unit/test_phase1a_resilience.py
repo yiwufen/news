@@ -165,7 +165,7 @@ def test_vector_index_rebuild_and_mid_batch_failure_preserve_live_snapshot(
 
     # Mid-batch failure in index_units must not pollute live snapshot
     class _FailOnSecondBatch:
-        model_name = "fail2"
+        model_name = "fake-bge"  # Same space, isolate the mid-batch failure.
         dim = 4
 
         def __init__(self) -> None:
@@ -523,3 +523,44 @@ def test_continuous_pipeline_uses_custom_db_path_for_vector_index(
     )
     assert pipeline._vector_index is not None
     assert pipeline._vector_index._vec_dir == tmp_path / "custom" / "vector_db"
+
+
+def test_vector_space_identity_and_legacy_guard(tmp_path, caplog):
+    import json
+
+    path = str(tmp_path / "news.db")
+    unit_a, unit_b = _make_unit("a", "alpha"), _make_unit("b", "beta")
+    model_a = _DeterministicProvider()
+    model_b = _DeterministicProvider()
+    model_b.model_name = "model-B"
+    model_c = _DeterministicProvider()
+    model_c.model_name = "model-C"
+    model_c.dim = 2
+    model_c.embed = lambda texts: [[1., 2.] for _ in texts]
+    reader = VectorIndex(path, model_a)
+    reader.index_units([unit_a])
+    manifest = tmp_path / "vector_db" / "manifest.json"
+    before = manifest.read_bytes()
+    for provider in [model_b, model_c]:
+        index = VectorIndex(path, provider)
+        with pytest.raises(RuntimeError, match="rebuild"):
+            index.index_units([unit_b])
+        with pytest.raises(RuntimeError, match="rebuild"):
+            index.search("beta")
+        with pytest.raises(RuntimeError, match="rebuild"):
+            index.score_ids("beta", ["a"])
+        assert manifest.read_bytes() == before
+    model_a.embed = lambda texts: [[1., 2.] for _ in texts]
+    with pytest.raises(RuntimeError, match="rebuild"):
+        reader.index_units([unit_b])
+    assert manifest.read_bytes() == before
+    legacy = json.loads(before)
+    del legacy["embedding_space"]
+    manifest.write_text(json.dumps(legacy))
+    old = VectorIndex(path, _DeterministicProvider())
+    assert old.search("alpha") and "unverified" in caplog.text
+    with pytest.raises(RuntimeError, match="rebuild"):
+        old.index_units([unit_b])
+    assert VectorIndex(path, model_b).rebuild([unit_a, unit_b]) == 2
+    with pytest.raises(RuntimeError, match="rebuild"):
+        old.index_units([unit_a])

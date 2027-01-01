@@ -94,3 +94,131 @@ def test_offline_llm_settings(monkeypatch, tmp_path, caplog, current, legacy):
     assert config.get_offline_model() == "offline"
     assert ("conflict" in caplog.text.lower()) == (current == "new" and legacy == "old")
     assert "sentinel-" not in caplog.text
+
+
+@pytest.mark.parametrize("role,old,old_url", [
+    ("EMBEDDING", "OPENAI_EMBEDDING", "OPENAI_EMBEDDING_BASE_URL"),
+    ("RERANK", "SILICONFLOW", "SILICONFLOW_BASE_URL"),
+    ("OFFLINE_LLM", "ANTHROPIC", "ANTHROPIC_API_BASE_URL"),
+])
+@pytest.mark.parametrize("migration", ["url_only", "key_only", "complete", "equivalent", "model_only"])
+def test_role_request_destination(monkeypatch, tmp_path, caplog, role, old, old_url, migration):
+    import httpx
+    from src.llm import client
+    from src.llm.config import LLMConfig
+
+    monkeypatch.chdir(tmp_path)
+    legacy = "https://legacy.invalid/v1"
+    selected = "https://selected.invalid/v1"
+    monkeypatch.setenv(old + "_API_KEY", "fake-legacy")
+    monkeypatch.setenv(old_url, legacy)
+    monkeypatch.setenv(role + "_MODEL", "  fake-model  ")
+    monkeypatch.setenv(role + "_API_KEY", "fake-current" if migration in ("complete", "key_only") else " ")
+    url = selected if migration in ("complete", "url_only") else legacy + "/" if migration == "equivalent" else " "
+    monkeypatch.setenv(role + "_BASE_URL", url)
+    seen = []
+
+    def transport(request):
+        seen.append(request)
+        return httpx.Response(200, json={"id": "mock", "type": "message", "role": "assistant",
+                                         "content": [], "model": "fake-model", "usage": {},
+                                         "data": [{"index": 0, "embedding": [1]}], "results": []})
+
+    with httpx.Client(transport=httpx.MockTransport(transport)) as mock:
+        monkeypatch.setattr(httpx, "post", mock.post)
+        monkeypatch.setattr(client, "get_llm_config", LLMConfig)
+        sdk = client.Anthropic
+        monkeypatch.setattr(client, "Anthropic", lambda **kw: sdk(http_client=mock, **kw))
+
+        def invoke():
+            if role == "EMBEDDING":
+                OpenAICompatEmbedding().embed(["test"])
+            elif role == "RERANK":
+                SiliconFlowReranker().rerank("test", ["test"])
+            else:
+                llm, model = client.create_offline_llm_client()
+                llm.messages.create(model=model, messages=[], max_tokens=1)
+
+        if migration in ("url_only", "key_only"):
+            with pytest.raises(ValueError) as error:
+                invoke()
+            assert not seen
+            assert "fake-" not in str(error.value) + caplog.text
+            assert ".invalid" not in str(error.value) + caplog.text
+        else:
+            invoke()
+            assert len(seen) == 1
+            request = seen[0]
+            assert request.url.host == ("selected.invalid" if migration == "complete" else "legacy.invalid")
+            key = "fake-current" if migration == "complete" else "fake-legacy"
+            if role == "OFFLINE_LLM":
+                assert request.headers["x-api-key"] == key
+            else:
+                assert request.headers["authorization"] == "Bearer " + key
+            assert json.loads(request.content)["model"] == "fake-model"
+
+
+def test_whitespace_llm_overrides_and_rerank_redaction(monkeypatch, tmp_path, caplog):
+    import httpx
+    from src.llm.config import LLMConfig
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OFFLINE_LLM_MODEL", "  ")
+    monkeypatch.setenv("ANTHROPIC_MODEL", " legacy-model ")
+    monkeypatch.setenv("OFFLINE_LLM_MAX_TOKENS", "  ")
+    monkeypatch.setenv("ANTHROPIC_MAX_TOKENS", "128")
+    config = LLMConfig()
+    assert config.get_offline_model() == "legacy-model" and config.get_offline_max_tokens() == 128
+    monkeypatch.setenv("RERANK_API_KEY", "fake-key")
+    monkeypatch.setenv("RERANK_BASE_URL", "https://invalid.example/private-sentinel")
+    monkeypatch.setattr("src.retrieval.reranker.time.sleep", lambda _: None)
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(401, text="private-sentinel"))) as mock:
+        monkeypatch.setattr(httpx, "post", mock.post)
+        with pytest.raises(RuntimeError):
+            SiliconFlowReranker().rerank("test", ["test"])
+    assert "auth_401" in caplog.text and "private-sentinel" not in caplog.text
+
+
+@pytest.mark.parametrize("shell,file_value", [
+    ("fake-shell", "fake-file"), ("fake-shell", ""), ("", "fake-file"), (None, "fake-file"),
+])
+def test_admin_shell_precedence(tmp_path, shell, file_value):
+    if not shutil.which("docker") or subprocess.run(
+            ["docker", "compose", "version"], capture_output=True).returncode:
+        pytest.skip("Docker Compose not installed")
+    env_file = tmp_path / "staging.env"
+    env_file.write_text(f"ADMIN_TOKEN={file_value}\nJWT_SECRET={file_value}\nIMAGE_TAG=synthetic\n")
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "ENV_FILE": str(env_file)}
+    if shell is not None:
+        env.update(ADMIN_TOKEN=shell, JWT_SECRET=shell)
+    args = ["docker", "compose", "--env-file", str(env_file), "config", "--format", "json"]
+    services = json.loads(subprocess.check_output(args, env=env))["services"]
+    for key in ("ADMIN_TOKEN", "JWT_SECRET"):
+        assert services["admin"]["environment"][key] == (shell or file_value)
+        assert services["mcp"]["environment"].get(key, "") == file_value
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_launchers_select_one_mount_and_image(tmp_path, explicit):
+    if not shutil.which("docker") or subprocess.run(
+            ["docker", "compose", "version"], capture_output=True).returncode:
+        pytest.skip("Docker Compose not installed")
+    folder = tmp_path / "configuration"
+    folder.mkdir()
+    chosen = folder / "staging.env"
+    expected = tmp_path / "store" if explicit else folder
+    (folder / ".env").write_text("IMAGE_TAG=wrong\n")
+    chosen.write_text("IMAGE_TAG=synthetic\nADMIN_TOKEN=fake-file\nJWT_SECRET=fake-file\n"
+                      + (f"KNOWLEDGE_DIR={expected}\n" if explicit else ""))
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "ENV_FILE": str(chosen),
+           "ADMIN_TOKEN": "   ", "JWT_SECRET": "fake-shell"}
+    for unit in ("mcp", "ingestion", "fetch"):
+        assert "ExecStart=/bin/bash deploy/compose.sh " in Path(f"deploy/knowledge-{unit}.service").read_text()
+    args = ["bash", "deploy/compose.sh", "config", "--format", "json"]
+    data = json.loads(subprocess.check_output(args, env=env))["services"]
+    for name in ("mcp", "admin"):
+        service = data[name]
+        assert service["image"].endswith(":synthetic")
+        assert service["volumes"][0]["source"] == str(expected / "data")
+        assert service["environment"]["ADMIN_TOKEN"] == "fake-file"
+        assert service["environment"]["JWT_SECRET"] == ("fake-shell" if name == "admin" else "fake-file")

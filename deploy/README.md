@@ -22,9 +22,9 @@ CI（`.github/workflows/ci.yml`）只负责测试、镜像构建与推送 GHCR�
 
 ## Provider configuration and offline pipeline health
 
-### Migrating without downtime for old images
+### Provider migration
 
-Existing deployments can keep every legacy name. New images read the first nonblank value in each row, preferring the left column. Conflicting nonblank credentials, URLs or embedding/reranking models produce a warning with the variable names only. The existing offline model and token settings still override the global defaults intentionally.
+Existing provider names remain supported. Configure a key and base URL as a pair for each role. A complete preferred pair wins over a legacy pair, with conflicts logged by variable name only. Changing just one side of a legacy custom pair fails before sending a request. A duplicate key or the same endpoint with a trailing slash is safe during migration. Model names remain independent overrides. Blank and whitespace-only fields are ignored, including offline model and token overrides.
 
 | Preferred name | Legacy name or global default | Role |
 |---|---|---|
@@ -39,17 +39,23 @@ Existing deployments can keep every legacy name. New images read the first nonbl
 | `RERANK_BASE_URL` | `SILICONFLOW_BASE_URL` | SiliconFlow-compatible reranking |
 | `RERANK_MODEL` | `SILICONFLOW_RERANK_MODEL` | Reranking model |
 
-Migrate one complete role at a time. Keep old and new values equal while older images or long-running workers remain in use. Verify the endpoint, key and model belong together before switching providers. Each role needs its own explicit credential even when sharing a vendor. Renaming variables alone leaves vectors unchanged. A different embedding space requires a matching index rebuild with `knowledge-cli index-vectors --rebuild`. Roll back by restoring legacy names and the previous image and matching index. Older images ignore the additive health table.
+Keep both sets equal during a rolling upgrade. Keys never fall back across roles. Set the embedding URL explicitly. The LLM SDK and reranker retain their respective defaults of `https://api.anthropic.com` and `https://api.siliconflow.cn/v1`. Changing a model does not change the endpoint.
+
+### Vector index compatibility
+
+New manifests identify the embedding endpoint and model using a fingerprint that excludes the API key. A variable rename or key rotation with the same endpoint and model preserves the space. A different endpoint or model blocks both appends and queries against a known incompatible space even at the same dimension. Vector dimensions are checked against FAISS. These checks cannot identify a provider silently replacing a model behind the same name, endpoint and dimension.
+
+**Upgrade gate for existing indexes.** An older manifest or two-file index without identity remains readable with a warning and a dimension check. Its space is unverified. Appends are blocked until an operator verifies the intended provider and explicitly rebuilds with `knowledge-cli index-vectors --rebuild`. Plan this before resuming vector writes. Never change models while relying on unverified legacy reads. The worker continues saving documents and exposes index failures separately in Admin. No automatic rebuild occurs. For rollback, restore legacy variables, the previous image and its matching index. Older images ignore the additive health table.
 
 ### Selecting the deployment file
 
-The default remains `/home/deployer/knowledge/.env`. The app Compose file uses `ENV_FILE` for both MCP and Admin, falling back to `$KNOWLEDGE_DIR/.env`. The same MCP service supplies the one-off ingestion and fetch containers. `deploy.sh` exports the absolute selected path and passes it to Compose interpolation. Admin reads `ADMIN_TOKEN` and `JWT_SECRET` directly from that service file. Put them there if previously supplied only by the launching shell. Empty shell interpolation can no longer erase them.
+The default is `/home/deployer/knowledge/.env`. Configure the same absolute `ENV_FILE` in deploy.sh's environment and all three systemd units. Install the updated unit templates manually when adopting the shared launcher. Both deploy.sh and systemd call `bash deploy/compose.sh`, which passes this file to Compose for interpolation and to both services through `env_file`. MCP, Admin, ingestion and fetch mount the same `data/` directory. Its parent defaults to the selected file's directory. Set `KNOWLEDGE_DIR` in that file for a different location, and avoid conflicting shell definitions. Keep deployment files outside the checkout and use syntax compatible with Bash and Compose.
 
-For a custom file, set the same absolute `ENV_FILE` in all three systemd units via their environment or drop-ins. Set `KNOWLEDGE_DIR` in the file to the host directory containing `data/` for non-default mounts. Updated unit templates require manual installation. Direct Compose commands need **both** the exported variable for service injection and `--env-file` for interpolation. Keep deployment files outside the Git checkout and use syntax compatible with both Bash and Compose.
+A nonblank shell `ADMIN_TOKEN` or `JWT_SECRET` overrides only the corresponding Admin service value. The launcher ignores empty and whitespace-only shell overrides. The existing shared file still supplies its own values to services using it. Run the launcher from the repository root. For direct Compose use, export both `ENV_FILE` and `KNOWLEDGE_DIR`, and pass `--env-file "$ENV_FILE"`. Avoid printing the resolved environment.
 
 ```sh
 export ENV_FILE=/absolute/path/to/staging.env
-docker compose --env-file "$ENV_FILE" config --quiet
+bash deploy/compose.sh config --quiet
 ```
 
 ### Responding to a stalled ingestion worker
@@ -58,8 +64,19 @@ Open **Admin → Dashboard** or **Processing**. Both poll the authenticated `GET
 
 * For 401/403, verify the affected role's endpoint, key and access. For 429, check quota and rate limits. The last observation and its UTC timestamp come from real worker calls. A later successful call updates that role. An unobserved role is unknown. Polling never calls a provider or sends notifications.
 * After repairing a tripped dependency, have an authorized operator restart **knowledge-ingestion** with the correct image and configuration. Verify a new heartbeat, advancing success time and declining backlog. A successful probe or Admin document rerun cannot reset the worker. A restart starts a new observation window and does not by itself confirm recovery.
+* `malformed` indicates a bad embedding response, including missing, duplicate or invalid indices, bad cardinality, dimensions or non-finite values. The worker counts failed entity enhancements toward the same breaker as authentication failures. Historical processing errors are reduced to known stage and category labels on read.
+* Docker inspection uses the current container's start time. An unavailable inspection displays unknown. An older unversioned or invalid heartbeat also displays unknown until the upgraded worker publishes a valid version 1 snapshot.
 * For stale or unknown data, check the worker, shared database mount, permissions and version. The continuous `_run_offline` loop is the sole publisher. One transactional row in `offline_pipeline_health` holds up to 12 completed runs plus a heartbeat at run boundaries, status changes and document boundaries about every 30 seconds. A newer worker supersedes older writes. A failed write creates an empty `<db>.offline-unavailable` marker until a successful write. If storage cannot accept either write, rely on heartbeat expiry. Long individual calls can also trigger expiry. Older workers without telemetry display unknown.
-* Backlog covers all articles eligible for default incremental processing, independent of a manual time slice. It includes never-attempted, failed, pending and partial articles. Only matching `success` rows leave the queue, including zero-unit documents. `oldest_pending_age` measures seconds since ingestion. `last_success_at` comes from the latest matching success in the current log. SQLite timestamps are UTC. Document aggregates are cached for up to a minute. `units_per_run` averages saved units over the displayed window, including halted cycles. Unknown measurements are null.
-* Default alerts flag a heartbeat older than 1,800 seconds (`PIPELINE_STALE_SECONDS`), pending work at least six hours old without a success for six hours (`PIPELINE_STALL_HOURS`), three consecutive backlog increases, and three consecutive enhancement failures (`PIPELINE_FAIL_FAST_THRESHOLD`). These positive integer settings affect Admin only. The worker still trips at five. Empty queues never trigger a no-progress alert.
+* Backlog covers all articles eligible for default incremental processing, independent of a manual time slice. It includes never-attempted, failed, pending and partial articles. Only matching `success` rows leave the queue, including zero-unit documents. `oldest_pending_age` measures seconds since ingestion. `last_success_at` comes from the latest matching success in the current log. SQLite timestamps are UTC. Document aggregates are cached for up to a minute with schema checks on every poll. Missing or invalid ingestion times make the oldest pending age unknown. `units_per_run` averages saved units over the displayed window, including halted cycles. Unknown measurements are null.
+* A heartbeat older than 1,800 seconds (`PIPELINE_STALE_SECONDS`) triggers a warning. Critical alerts flag three consecutive increases in backlog, three consecutive enhancement failures (`PIPELINE_FAIL_FAST_THRESHOLD`), an index failure or a pending queue with no success in six hours (`PIPELINE_STALL_HOURS`). If no success has ever been recorded, use the age of the oldest pending article. An empty queue does not trigger a stall. The positive integer settings affect Admin only. The worker still trips at five.
 
-No cost-free, model-specific credential and quota probe is established for these compatible APIs. Immediate rotation verification remains a follow-up. Require a documented safe vendor operation, explicit admin authorization, bounded timeout and rate limiting, sanitized results and no ingestion or breaker changes.
+### Open follow-up for issue #39 — immediate rotation verification
+
+Only passive observations are implemented. A tripped worker cannot validate a rotated key. No safe cost-free model-specific credential and quota check has been established for the supported compatible providers.
+
+Proposed acceptance criteria for a future probe:
+
+1. An authenticated administrator explicitly selects one configured role (`llm` or `embedding`) and confirms one request. Accept no caller-provided URLs, keys or prompts. Use the same configured role, endpoint and model as the worker and verify that both processes use the same configuration revision.
+2. Enable only provider adapters with a documented non-billable capability that proves model access. A model listing alone cannot prove usable quota. Return `unsupported` for unavailable checks and `unknown` for unverified capabilities.
+3. Allow one attempt per role per minute across Admin workers. Enforce a five-second wall-clock deadline, no retries and no redirects. Return only the role, UTC observation time and a bounded status such as `ok`, `auth_401`, `auth_403`, `quota_429`, `timeout`, `upstream`, `unsupported` or `unknown`.
+4. Test authorization, redaction, timeout, throttling and isolation using mocked transports. Polling must never trigger a probe. Probe results cannot mutate the breaker, ingest documents, replace passive evidence, restart a service or send notifications.

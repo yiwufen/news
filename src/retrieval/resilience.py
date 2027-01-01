@@ -334,6 +334,10 @@ class CachedEmbeddingProvider:
         return self._provider.dim
 
     @property
+    def embedding_endpoint(self) -> str:
+        return getattr(self._provider, "embedding_endpoint", "")
+
+    @property
     def model_name(self) -> str:
         return self._provider.model_name
 

@@ -1525,7 +1525,10 @@ class EntityResolver:
         # EntityEnhancementError instead of silently picking candidates[0].
         all_texts = [ku_context] + candidate_texts
         try:
+            from src.retrieval.embedding import validate_vectors
+
             embeddings = self._embedding_provider.embed(all_texts)  # type: ignore[union-attr]
+            validate_vectors(embeddings, len(all_texts))
         except Exception as exc:
             raise EntityEnhancementError(
                 f"Entity embedding failed ({category(exc)})"

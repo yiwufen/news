@@ -18,7 +18,8 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import httpx
 
-from src.provider_env import provider_env
+from src.offline_health import category
+from src.provider_env import AmbiguousProvider, credentials, provider_env
 
 if TYPE_CHECKING:
     from src.retrieval.resilience import OnlineCircuitBreaker
@@ -60,8 +61,7 @@ class SiliconFlowReranker:
         circuit_breaker: OnlineCircuitBreaker | None = None,
         read_timeout: float = ONLINE_READ_TIMEOUT,
     ) -> None:
-        self._base_url = provider_env("RERANK_BASE_URL", "SILICONFLOW_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
-        self._api_key = provider_env("RERANK_API_KEY", "SILICONFLOW_API_KEY")
+        self._api_key, self._base_url = credentials("RERANK", "SILICONFLOW", default_url=DEFAULT_BASE_URL)
         self._model = provider_env("RERANK_MODEL", "SILICONFLOW_RERANK_MODEL", DEFAULT_RERANK_MODEL)
 
         if not self._api_key:
@@ -148,7 +148,7 @@ class SiliconFlowReranker:
                     "Rerank attempt %d/%d failed: %s — retrying in %.1fs",
                     attempt + 1,
                     retries,
-                    exc,
+                    category(exc),
                     delay,
                 )
                 time.sleep(delay)
@@ -215,11 +215,11 @@ class SiliconFlowReranker:
                     ) from exc
                 except httpx.TimeoutException as exc:
                     guard.record_failure()
-                    raise RuntimeError(f"Online rerank timed out: {exc}") from exc
+                    raise RuntimeError("Online rerank timed out") from exc
                 except (KeyError, ValueError, TypeError) as exc:
                     guard.record_failure()
                     raise RuntimeError(
-                        f"Online rerank malformed response: {exc}"
+                        "Online rerank malformed response"
                     ) from exc
                 except httpx.HTTPError as exc:
                     if attempt + 1 < ONLINE_MAX_RETRIES:
@@ -250,6 +250,8 @@ def try_create_reranker(*, online: bool = False) -> SiliconFlowReranker | None:
         return None
     try:
         return SiliconFlowReranker(online=online)
+    except AmbiguousProvider:
+        raise
     except Exception:
-        logger.warning("Reranker creation failed", exc_info=True)
+        logger.warning("Reranker creation failed")
         return None

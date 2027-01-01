@@ -26,7 +26,6 @@ set -euo pipefail
 
 REPO_DIR="${REPO_DIR:-/home/deployer/knowledge/repo}"
 ENV_FILE="${ENV_FILE:-/home/deployer/knowledge/.env}"
-DATA_DIR="${DATA_DIR:-/home/deployer/knowledge/data}"
 DOMAIN="${DOMAIN:-localhost}"
 RETRY_ATTEMPTS="${RETRY_ATTEMPTS:-3}"
 RETRY_BASE_DELAY="${RETRY_BASE_DELAY:-15}"
@@ -64,6 +63,8 @@ fi
 # Caller-supplied IMAGE_TAG (updater/manual passes sha-<commit>) must be captured
 # before `set -a; source` below, which would re-export the stale persisted value.
 REQUESTED_TAG="${IMAGE_TAG:-}"
+REQUESTED_ADMIN_TOKEN="${ADMIN_TOKEN:-}"
+REQUESTED_JWT_SECRET="${JWT_SECRET:-}"
 
 # Load env vars into shell so ${NEO4J_PASSWORD} interpolation works
 SELECTED_ENV_FILE="$(realpath -- "${ENV_FILE}")"
@@ -73,6 +74,8 @@ set +a
 # Compose interpolation and service env_file must use the same absolute file.
 export ENV_FILE="${SELECTED_ENV_FILE}"
 export KNOWLEDGE_DIR="${KNOWLEDGE_DIR:-$(dirname "${ENV_FILE}")}"
+if [[ -n "${REQUESTED_ADMIN_TOKEN//[[:space:]]/}" ]]; then export ADMIN_TOKEN="$REQUESTED_ADMIN_TOKEN"; fi
+if [[ -n "${REQUESTED_JWT_SECRET//[[:space:]]/}" ]]; then export JWT_SECRET="$REQUESTED_JWT_SECRET"; fi
 export DOMAIN
 IMAGE_TAG="${REQUESTED_TAG:-${IMAGE_TAG:-master}}"
 export IMAGE_TAG
@@ -102,7 +105,7 @@ git clean -fd
 git pull --ff-only origin master
 
 # --- 2. Ensure data directory exists ---
-mkdir -p "${DATA_DIR}"
+mkdir -p "${DATA_DIR:-${KNOWLEDGE_DIR}/data}"
 
 # --- 3. Pull pinned images & recreate containers ---
 # Pulls go through the docker daemon: if ghcr.io is unreachable from the
@@ -110,7 +113,7 @@ mkdir -p "${DATA_DIR}"
 # docker.service) — shell-level HTTP_PROXY exports do not affect `pull`.
 echo "[2/4] Pulling images (IMAGE_TAG=${IMAGE_TAG})..."
 with_retry "docker compose pull (${IMAGE_TAG})" \
-    docker compose --env-file "${ENV_FILE}" pull mcp admin
+    bash deploy/compose.sh pull mcp admin
 
 # Persist the deployed tag only AFTER images are pulled successfully so a
 # failed pull never leaves `.env` pointing at an unpulled tag. The ingestion
@@ -125,7 +128,7 @@ if [ -n "${REQUESTED_TAG}" ]; then
 fi
 
 echo "[2a] Recreating containers..."
-docker compose --env-file "${ENV_FILE}" up -d --no-build --remove-orphans
+bash deploy/compose.sh up -d --no-build --remove-orphans
 
 # Caddy / cloudflared are NOT touched here: they run in the standalone infra
 # compose (deploy/infra/ on the server), so app deploys never restart the
@@ -135,9 +138,9 @@ docker compose --env-file "${ENV_FILE}" up -d --no-build --remove-orphans
 echo "[3/4] Waiting for health checks..."
 sleep 5
 
-if docker compose --env-file "${ENV_FILE}" ps | grep -q "unhealthy"; then
+if bash deploy/compose.sh ps | grep -q "unhealthy"; then
     echo "WARNING: Some services are unhealthy:"
-    docker compose --env-file "${ENV_FILE}" ps
+    bash deploy/compose.sh ps
     exit 1
 fi
 
@@ -146,6 +149,6 @@ docker image prune -f
 
 echo ""
 echo "=== Deploy complete ==="
-docker compose --env-file "${ENV_FILE}" ps
+bash deploy/compose.sh ps
 echo ""
 echo "MCP endpoint: https://${DOMAIN}/mcp"

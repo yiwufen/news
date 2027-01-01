@@ -5,8 +5,11 @@ import type { PipelineStatus } from '../api/types'
 
 const guidance: Record<string, string> = {
   tripped: 'Processing halted. Repair the dependency, then restart knowledge-ingestion and verify document progress.',
-  stalled: 'Pending articles are overdue. Check the processing log and provider limits.',
+  stalled: 'No recent success with pending work. Check the processing log and provider limits.',
   stale: 'Heartbeat overdue. Check the ingestion worker and shared database.',
+  detection_unavailable: 'Cannot verify the worker. Check Docker access and container inspection.',
+  unknown_success: 'Check invalid success timestamps in the processing log.',
+  index: 'Vector indexing failed. Check the embedding model and index before retrying.',
   stopped: 'No worker detected. Check knowledge-ingestion and process detection.',
   heartbeat_unavailable: 'Heartbeat unavailable. Check the worker version and shared database.',
   metrics_unavailable: 'Document counts unavailable. Check the shared database and schema.',
@@ -53,8 +56,8 @@ export default function PipelineHealth() {
       message={
         <Space wrap>
           <Typography.Text strong>Offline pipeline · {offline.state ?? 'unknown'}</Typography.Text>
-          <Tag>Worker {offline.running ? 'running' : 'stopped'}</Tag>
-          <Tag>Fetch {fetch.running ? 'running' : 'stopped'}</Tag>
+          <Tag>Worker {offline.detection_available === false ? 'unknown' : offline.running ? 'running' : 'stopped'}</Tag>
+          <Tag>Fetch {fetch.detection_available === false ? 'unknown' : fetch.running ? 'running' : 'stopped'}</Tag>
           <Typography.Text type="secondary">{mode}</Typography.Text>
         </Space>
       }
@@ -76,15 +79,18 @@ export default function PipelineHealth() {
           </Space>
           <Space wrap>
             <Typography.Text type="secondary">Last observed</Typography.Text>
-            {(['llm', 'embedding'] as const).map(role => {
+            {(['llm', 'embedding', 'index'] as const).map(role => {
               const obs = offline.dependencies?.[role]
+              if (role === 'index' && !obs) return null
               return (
                 <Tag key={role} color={obs && obs.status !== 'ok' ? 'red' : 'default'}>
-                  {role === 'llm' ? 'LLM' : 'Embedding'} · {obs ? obs.status + ' · ' + date(obs.observed_at) : 'unknown'}
+                  {role === 'llm' ? 'LLM' : role === 'index' ? 'Vector index' : 'Embedding'} · {obs ? obs.status + ' · ' + date(obs.observed_at) : 'unknown'}
                 </Tag>
               )
             })}
           </Space>
+          {offline.dependencies?.index?.status === 'rebuild_required' &&
+            'Confirm the configured embedding space before running knowledge-cli index-vectors --rebuild.'}
           {observations.some(([, obs]) => obs.status.startsWith('auth_')) && 'Check the affected provider’s key and endpoint.'}
           {observations.some(([, obs]) => obs.status === 'quota_429') && 'Check provider quota and rate limits.'}
         </Space>

@@ -19,9 +19,9 @@ Type=oneshot
 RemainAfterExit=yes
 Environment=ENV_FILE=/home/deployer/knowledge/.env
 WorkingDirectory=/home/deployer/knowledge/repo
-ExecStart=/usr/bin/docker compose --env-file ${ENV_FILE} up -d --remove-orphans
-ExecStop=/usr/bin/docker compose --env-file ${ENV_FILE} down
-ExecReload=/usr/bin/docker compose --env-file ${ENV_FILE} up -d --no-build --remove-orphans
+ExecStart=/bin/bash deploy/compose.sh up -d --remove-orphans
+ExecStop=/bin/bash deploy/compose.sh down
+ExecReload=/bin/bash deploy/compose.sh up -d --no-build --remove-orphans
 StandardOutput=journal
 StandardError=journal
 

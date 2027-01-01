@@ -8,10 +8,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings
 
-from src.provider_env import resolve
+from src.provider_env import credentials
 
 
 class LLMConfig(BaseSettings):
@@ -42,9 +42,20 @@ class LLMConfig(BaseSettings):
         "hide_input_in_errors": True,
     }
 
+    @field_validator("offline_model", "offline_max_tokens", "default_model", "default_max_tokens", mode="before")
+    @classmethod
+    def strip_override(cls, value: object, info: ValidationInfo) -> object:
+        if isinstance(value, str):
+            return value.strip() or cls.model_fields[info.field_name or ""].default
+        return value
+
     def model_post_init(self, context: object) -> None:
-        self.api_key = resolve("OFFLINE_LLM_API_KEY", self.offline_api_key, "ANTHROPIC_API_KEY", self.api_key)
-        self.base_url = resolve("OFFLINE_LLM_BASE_URL", self.offline_base_url, "ANTHROPIC_API_BASE_URL", self.base_url) or None
+        self.api_key, endpoint = credentials(
+            "OFFLINE_LLM", "ANTHROPIC", default_url="https://api.anthropic.com",
+            values=(self.offline_api_key, self.offline_base_url, self.api_key, self.base_url),
+        )
+        # Preserve the SDK's default when neither spelling supplied a URL.
+        self.base_url = endpoint if (self.offline_base_url or "").strip() or (self.base_url or "").strip() else None
 
     def get_offline_model(self) -> str:
         """获取离线处理使用的模型名称。"""

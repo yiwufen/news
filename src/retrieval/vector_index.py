@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -15,7 +16,8 @@ import faiss
 import numpy as np
 
 from src.knowledge_base import KnowledgeUnit
-from src.retrieval.embedding import EmbeddingProvider
+from src.offline_health import IndexRebuildRequired
+from src.retrieval.embedding import EmbeddingProvider, validate_vectors
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +71,7 @@ class _VectorSnapshot:
     next_id: int
     version_sig: tuple[int, int, int] | None  # (mtime_ns, size, ino)
     generation: int
+    embedding_space: str | None = None
 
 
 _EMPTY_SNAPSHOT = _VectorSnapshot(
@@ -230,6 +233,7 @@ class VectorIndex:
                 next_id=max(id_map.keys(), default=-1) + 1,
                 version_sig=sig_after,
                 generation=gen,
+                embedding_space=manifest.get("embedding_space"),
             )
 
         # Legacy two-file layout (faiss.index + id_map.json)
@@ -269,6 +273,8 @@ class VectorIndex:
                     self._snapshot = snap
                     self._loaded = True
                     if snap.index is not None:
+                        if snap.embedding_space is None:
+                            logger.warning("Legacy vector space unverified. Read only until knowledge-cli index-vectors --rebuild")
                         logger.info(
                             "Loaded FAISS index (%d vectors, gen=%d)",
                             snap.index.ntotal,
@@ -370,6 +376,7 @@ class VectorIndex:
                 "index_file": idx_target.name,
                 "id_map_file": idmap_target.name,
                 "ntotal": int(idx.ntotal),
+                "embedding_space": self._space_id(),
             }
             Path(manifest_tmp).write_text(
                 json.dumps(manifest_payload, ensure_ascii=False), encoding="utf-8"
@@ -393,17 +400,48 @@ class VectorIndex:
             next_id=next_id,
             version_sig=self._file_sig(manifest_path),
             generation=new_gen,
+            embedding_space=self._space_id(),
         )
         with self._lock:
             self._snapshot = new_snap
             self._loaded = True
         return new_snap
 
+    def _space_id(self) -> str:
+        # Keep URLs (including any private path), model strings and keys
+        # out of the manifest. Credential rotation does not change the space.
+        endpoint = getattr(self._provider, "embedding_endpoint", "")
+        model = self._provider.model_name
+        if not isinstance(model, str) or not model.strip():
+            raise IndexRebuildRequired()
+        identity = [endpoint if isinstance(endpoint, str) else "", model]
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+    def _check_space(self, snap: _VectorSnapshot, *, writing: bool = False) -> None:
+        if writing and self._active_trigger_sig() != snap.version_sig:
+            raise IndexRebuildRequired()
+        if snap.index is None:
+            return
+        if snap.embedding_space is None and not writing:
+            return  # Legacy compatibility, explicitly logged during load.
+        if snap.embedding_space != self._space_id():
+            raise IndexRebuildRequired()
+
+    def _query_vector(self, snap: _VectorSnapshot, query_text: str) -> np.ndarray:
+        self._check_space(snap)
+        vectors = self._provider.embed([query_text])
+        if validate_vectors(vectors, 1) != snap.dim:
+            raise IndexRebuildRequired()
+        q = np.array(vectors, dtype=np.float32)
+        faiss.normalize_L2(q)
+        return q
+
     def _save(self) -> None:
         """Persist current snapshot atomically (back-compat helper)."""
         snap = self._snapshot
         if snap.index is None or snap.dim is None:
             return
+        self._check_space(snap, writing=True)
         self._save_snapshot(
             snap.index,
             snap.id_map,
@@ -431,7 +469,8 @@ class VectorIndex:
         if not units:
             return 0
 
-        snap = self._load()
+        snap = self._ensure_fresh()
+        self._check_space(snap, writing=True)
         new_units = [u for u in units if u.ku_id not in snap.reverse_map]
         if not new_units:
             return 0
@@ -449,7 +488,9 @@ class VectorIndex:
             all_vectors.extend(batch_vecs)
             logger.info("Embedded %d/%d vectors", len(all_vectors), len(new_units))
 
-        dim = len(all_vectors[0])
+        dim = validate_vectors(all_vectors, len(new_units))
+        if snap.dim is not None and dim != snap.dim:
+            raise IndexRebuildRequired()
         if snap.index is None:
             new_idx = self._create_index(dim)
         else:
@@ -473,6 +514,7 @@ class VectorIndex:
             reverse_map[unit.ku_id] = int_id
         next_id = snap.next_id + len(new_units)
 
+        self._check_space(snap, writing=True)
         self._save_snapshot(
             new_idx, id_map, reverse_map, dim, next_id, snap.generation
         )
@@ -484,12 +526,7 @@ class VectorIndex:
         if snap.index is None or snap.index.ntotal == 0:
             return []
 
-        query_vectors = self._provider.embed([query_text])
-        if not query_vectors:
-            return []
-
-        q = np.array([query_vectors[0]], dtype=np.float32)
-        faiss.normalize_L2(q)
+        q = self._query_vector(snap, query_text)
 
         k = min(top_k, snap.index.ntotal)
         distances, indices = snap.index.search(q, k)  # type: ignore[call-arg]
@@ -519,12 +556,7 @@ class VectorIndex:
         if not int_ids:
             return {}
 
-        query_vectors = self._provider.embed([query_text])
-        if not query_vectors:
-            return {}
-
-        q = np.array([query_vectors[0]], dtype=np.float32)
-        faiss.normalize_L2(q)
+        q = self._query_vector(snap, query_text)
 
         inner = snap.index.index  # type: ignore[attr-defined]
         arr = np.stack(
@@ -577,7 +609,7 @@ class VectorIndex:
                 )
             all_vectors.extend(batch_vecs)
 
-        dim = len(all_vectors[0])
+        dim = validate_vectors(all_vectors, len(units))
         new_idx = self._create_index(dim)
         arr = np.array(all_vectors, dtype=np.float32)
         faiss.normalize_L2(arr)
