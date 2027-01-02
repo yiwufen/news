@@ -8,7 +8,7 @@
 
 ```bash
 umask 077
-uv sync --frozen
+uv sync --locked
 mkdir -p .tmp
 uv run python - <<'PY'
 from pathlib import Path

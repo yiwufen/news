@@ -25,7 +25,7 @@ git switch -c docs/short-topic upstream/master
 阅读[项目共享规范](docs/SHARED_RULES.md)，按[从干净检出验证服务](docs/local-check.md)准备隔离环境。使用 Python 3.13 和 uv。在 Linux 或 WSL 的独立 Linux 环境中，从仓库根目录运行基础检查。
 
 ```bash
-uv sync --frozen --dev
+uv sync --locked --dev
 uv run pytest
 uv run pyright .
 ```
@@ -42,9 +42,25 @@ npm run build
 - 接口、配置、命令、数据契约或部署步骤变化时，在同一个 PR 更新相应的文档和示例。文档改动至少核对链接、示例命令和渲染。
 - 记录实际运行的命令、环境与结果。检查失败或因环境限制未运行时，在 PR 中留下具体项目和原因。
 
+## 维护检查
+
+安装 [lychee](https://github.com/lycheeverse/lychee/releases)（CI 当前使用 0.24.2），从仓库根目录检查文档相对路径和标题锚点。命令在本地检查文件，外部网址会跳过。
+
+```bash
+lychee --offline --include-fragments --files-from .github/docs-link-inputs.txt
+```
+
+按输出中的源文件和目标修正路径或锚点，注意大小写。新增现行手册时，将其加入[检查清单](.github/docs-link-inputs.txt)。两项必需 CI 对纯文档 PR 同样运行。若镜像构建失败，在失败的 Docker 步骤查看对应依赖安装或前端编译错误；PR 构建仅验证镜像，发布条件见 [CI 工作流](.github/workflows/ci.yml)。
+
+[Dependabot 配置](.github/dependabot.yml)每周检查根目录 uv、`frontend/` 的 npm 和 GitHub Actions。每个生态的常规版本更新合并为一组，最多同时打开一个版本更新 PR。逐组审查兼容性和 CI 结果。基础镜像与 Compose 镜像标签由维护者核对上游发行说明，单独修改对应 Dockerfile 或 Compose 文件并验证两个镜像构建。
+
+锁文件检查失败时先确认依赖声明是否有意变更。Python 在根目录运行 `uv lock`，单独更新包用 `uv lock --upgrade-package <包名>`。npm 在 `frontend/` 运行 `npm install --package-lock-only`，升级依赖时用 `npm install <包名>@<版本>`。核对清单及锁文件差异后重跑上述安装、构建和基础检查。Actions 的手动升级更新工作流中的 `uses` 引用。依赖升级与自动化配置分开提交。
+
 ## 提交和评审
 
 用 PR 模板描述关联 Issue、影响范围及验证结果。会完整解决 Issue 时写 `Closes #编号`。仅作关联或仍有后续工作时写 `Refs #编号`。涉及上线或数据时补充回滚步骤和上线后的核查项，细节见[部署与回滚](deploy/README.md)。
+
+用户可见的改动在 PR「改动与影响范围」中写明影响对象、行为变化及迁移步骤，并更新对应使用手册。按合并 PR 查变更记录，按 master [CI 运行摘要](https://github.com/yiwufen/news/actions/workflows/ci.yml)查发布的镜像标签和提交号。主机上线结果在完成[运行版本核验](deploy/README.md#核实运行版本)后单独记录。
 
 `master` 的 ruleset 要求通过 PR 更新，合并时主题分支须包含目标分支的最新提交，并通过 `Lint & Test`、`Build & push images` 两项 CI 检查。合并前需要解决评审讨论。GitHub 当前要求的最低人工批准数为 0，由维护者判断是否合并。
 

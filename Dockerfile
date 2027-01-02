@@ -13,8 +13,8 @@ COPY pyproject.toml uv.toml uv.lock ./
 
 # Install production dependencies only (project itself is not installed —
 # at runtime we use `python -m src.cli` so source paths resolve correctly).
-# --frozen: resolve strictly from uv.lock so the image matches the tested env.
-RUN uv sync --frozen --no-dev --no-install-project
+# --locked also rejects a manifest that no longer matches uv.lock.
+RUN uv sync --locked --no-dev --no-install-project
 
 # Copy application code
 COPY src/ src/

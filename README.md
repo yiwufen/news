@@ -121,7 +121,7 @@
 在独立、全新检出中安装 uv 和 Python 3.13，从仓库根目录执行。安装依赖需要网络或已预热的缓存。使用未导出同名密钥、数据库路径和代理配置的终端，避免环境变量覆盖示例。
 
 ```bash
-uv sync --frozen
+uv sync --locked
 ```
 
 按[本地验证步骤](docs/local-check.md)从 [`.env.example`](.env.example) 创建隔离的根目录 `.env` 和可写的 `data/`。两个终端分别启动 MCP 和 Admin API。
