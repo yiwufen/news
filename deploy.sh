@@ -26,7 +26,6 @@ set -euo pipefail
 
 REPO_DIR="${REPO_DIR:-/home/deployer/knowledge/repo}"
 ENV_FILE="${ENV_FILE:-/home/deployer/knowledge/.env}"
-DATA_DIR="${DATA_DIR:-/home/deployer/knowledge/data}"
 DOMAIN="${DOMAIN:-localhost}"
 RETRY_ATTEMPTS="${RETRY_ATTEMPTS:-3}"
 RETRY_BASE_DELAY="${RETRY_BASE_DELAY:-15}"
@@ -61,18 +60,43 @@ if [ ! -f "${ENV_FILE}" ]; then
     exit 1
 fi
 
-# Caller-supplied IMAGE_TAG (updater/manual passes sha-<commit>) must be captured
-# before `set -a; source` below, which would re-export the stale persisted value.
-REQUESTED_TAG="${IMAGE_TAG:-}"
-
-# Load env vars into shell so ${NEO4J_PASSWORD} interpolation works
-set -a
-source "${ENV_FILE}"
-set +a
-export KNOWLEDGE_DIR="${KNOWLEDGE_DIR:-$(dirname "${ENV_FILE}")}"
-export DOMAIN
-IMAGE_TAG="${REQUESTED_TAG:-${IMAGE_TAG:-master}}"
+# The process environment is the caller's authority for an explicit pin.
+# Compose reads the selected env file as dotenv data, including service settings.
+readonly REQUESTED_TAG="${IMAGE_TAG:-}"
+export NEWS_DEPLOY_ENV_DIR="$(cd "$(dirname "${ENV_FILE}")" && pwd)"
+# Keep the selected file name, including a symlink that persistence must recheck.
+ENV_FILE="${NEWS_DEPLOY_ENV_DIR}/$(basename "${ENV_FILE}")"
+REPO_DIR="$(cd "${REPO_DIR}" && pwd)"
+DEPLOY_SUPPORT="$(cd "$(dirname "${BASH_SOURCE[0]}")/deploy" && pwd)"
+source "${DEPLOY_SUPPORT}/verify-release.sh"
+if [[ -n "${REQUESTED_TAG}" ]]; then
+    IMAGE_TAG="${REQUESTED_TAG}"
+else
+    IMAGE_TAG=$(configured_release_tag "${REPO_DIR}" "${ENV_FILE}") || {
+        echo "ERROR: Could not resolve the configured News release." >&2
+        exit 1
+    }
+fi
+if ! valid_release_tag "${IMAGE_TAG}"; then
+    echo "ERROR: Invalid requested News release tag." >&2
+    exit 1
+fi
 export IMAGE_TAG
+readonly ENV_FILE REPO_DIR
+DATA_DIR="${DATA_DIR:-${NEWS_DEPLOY_ENV_DIR}/data}"
+
+# Compose normally gives the shell precedence. Reject ambiguous Admin
+# credentials before any pull or recreation, using Compose's dotenv parser.
+if [[ -v ADMIN_TOKEN || -v JWT_SECRET ]]; then
+    if ! python3 "${DEPLOY_SUPPORT}/check-admin-credentials.py" "${REPO_DIR}" "${ENV_FILE}"; then
+        echo "ERROR: Could not verify Admin credential precedence. Check ADMIN_TOKEN and JWT_SECRET in the caller and selected env file." >&2
+        exit 1
+    fi
+fi
+
+quiet_news_compose() {
+    news_compose "${REPO_DIR}" "${ENV_FILE}" "$@" >/dev/null 2>&1
+}
 
 # --- 1. Pull latest code ---
 cd "${REPO_DIR}"
@@ -106,43 +130,37 @@ mkdir -p "${DATA_DIR}"
 # host, configure the proxy at the daemon level (systemd drop-in for
 # docker.service) — shell-level HTTP_PROXY exports do not affect `pull`.
 echo "[2/4] Pulling images (IMAGE_TAG=${IMAGE_TAG})..."
-with_retry "docker compose pull (${IMAGE_TAG})" \
-    docker compose --env-file "${ENV_FILE}" pull mcp admin
+with_retry "Docker Compose image pull (${IMAGE_TAG})" \
+    quiet_news_compose pull mcp admin
 
-# Persist the deployed tag only AFTER images are pulled successfully so a
-# failed pull never leaves `.env` pointing at an unpulled tag. The ingestion
-# and fetch systemd units run `docker compose run --rm mcp ...` outside this
-# script and must resolve the same image the service containers run.
-if [ -n "${REQUESTED_TAG}" ]; then
-    if grep -q '^IMAGE_TAG=' "${ENV_FILE}"; then
-        sed -i "s|^IMAGE_TAG=.*|IMAGE_TAG=${IMAGE_TAG}|" "${ENV_FILE}"
-    else
-        echo "IMAGE_TAG=${IMAGE_TAG}" >> "${ENV_FILE}"
-    fi
-fi
-
-echo "[2a] Recreating containers..."
-docker compose --env-file "${ENV_FILE}" up -d --no-build --remove-orphans
-
-# Caddy / cloudflared are NOT touched here: they run in the standalone infra
-# compose (deploy/infra/ on the server), so app deploys never restart the
-# shared proxy or interrupt fin-trace traffic.
-
-# --- 4. Health check ---
-echo "[3/4] Waiting for health checks..."
-sleep 5
-
-if docker compose --env-file "${ENV_FILE}" ps | grep -q "unhealthy"; then
-    echo "WARNING: Some services are unhealthy:"
-    docker compose --env-file "${ENV_FILE}" ps
+echo "[2a] Recreating Admin and MCP..."
+if ! quiet_news_compose up -d --no-build mcp admin; then
+    echo "ERROR: Admin and MCP recreation failed. Inspect running roles before retrying or rolling back." >&2
     exit 1
 fi
 
-echo "[4/4] Cleaning up old images..."
-docker image prune -f
+# Require the actual running image and Docker health for each managed role.
+# Leave the prior shared pin intact if recreation or readiness fails.
+echo "[3/4] Verifying Admin and MCP readiness..."
+for ((attempt = 1; attempt <= 24; attempt++)); do
+    if verify_running_release "${IMAGE_TAG}" "${REPO_DIR}" "${ENV_FILE}"; then
+        break
+    fi
+    if ((attempt == 24)); then
+        echo "ERROR: Release readiness verification failed. Inspect running roles before retrying or rolling back." >&2
+        exit 1
+    fi
+    sleep 5
+done
 
-echo ""
-echo "=== Deploy complete ==="
-docker compose --env-file "${ENV_FILE}" ps
-echo ""
+# The pin writer must retain the deployment PID so direct cancellation
+# cannot leave a child that commits later. Completion follows a verified pin.
+if [[ -n "${REQUESTED_TAG}" ]]; then
+    exec python3 "${DEPLOY_SUPPORT}/persist-release-pin.py" "${IMAGE_TAG}" "${REPO_DIR}" "${ENV_FILE}" --finish-deploy "${DOMAIN}"
+fi
+
+echo "[4/4] Cleaning up dangling images..."
+docker image prune -f >/dev/null 2>&1 || echo "WARNING: Image cleanup failed." >&2
+
+echo "=== Deploy complete. Verified Admin and MCP at ${IMAGE_TAG}. ==="
 echo "MCP endpoint: https://${DOMAIN}/mcp"

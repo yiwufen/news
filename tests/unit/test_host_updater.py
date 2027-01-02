@@ -274,7 +274,9 @@ def test_semver_tag_up_to_date_and_no_auto_downgrade(tmp_path: Path) -> None:
     assert results[0].status == "skipped"
 
 
-def test_branch_sha_requires_all_images_ready_before_deploy(tmp_path: Path) -> None:
+def test_branch_sha_requires_all_images_ready_before_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     seed, host = _init_origin_and_clone(tmp_path, "news", "master")
     (seed / "app.py").write_text("print('v2')\n", encoding="utf-8")
     _git(seed, "add", "app.py")
@@ -313,6 +315,10 @@ def test_branch_sha_requires_all_images_ready_before_deploy(tmp_path: Path) -> N
         results = updater.run_updater(updater.UpdaterConfig.from_file(cfg_path))
     assert results[0].status == "skipped"
     assert not marker.exists()
+
+    # The real changed-pin and verification entry points are covered by
+    # test_news_deploy. Keep this fixture focused on registry publication.
+    monkeypatch.setattr(updater, "verify_news_release", lambda _, env: env["IMAGE_TAG"] == target_tag)
 
     # Both images published -> deploys with IMAGE_TAG=sha-<sha>
     manifests = {
@@ -449,3 +455,32 @@ def test_edge_net_isolation_contract() -> None:
     assert "\n  knowledge-net:" not in infra_compose
     assert "\n  edge-net:\n    external: true" in infra_compose
 
+
+
+@pytest.mark.parametrize("ready", [True, False])
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_news_matching_pin_requires_running_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ready: bool, dry_run: bool,
+) -> None:
+    tag = "sha-" + "a" * 40
+    config = updater.AppConfig.from_dict({
+        "name": "news", "strategy": "branch-sha", "repo_dir": str(tmp_path),
+        "branch": "master", "images": ["yiwufen/news-mcp", "yiwufen/news-admin"],
+        "deploy_cmd": ["bash", "deploy.sh"],
+    })
+    config.env_file.write_text(f"IMAGE_TAG={tag}\n")
+    monkeypatch.setattr(updater, "git_out", lambda *_: "a" * 40)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert kwargs["env"]["ENV_FILE"] == str(config.env_file)
+        assert kwargs["env"]["IMAGE_TAG"] == tag
+        assert kwargs.get("capture_output", True)
+        return subprocess.CompletedProcess(command, int(not ready), "", "")
+
+    monkeypatch.setattr(updater, "run_cmd", run)
+    result = updater.process_app(config, None, dry_run=dry_run, force=False)
+    assert result.status == ("up_to_date" if ready else "failed")
+    assert calls == [["bash", "deploy/verify-release.sh", "--persisted", tag, str(tmp_path), str(config.env_file)]]
+    assert config.env_file.read_text() == f"IMAGE_TAG={tag}\n"
