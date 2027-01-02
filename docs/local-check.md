@@ -86,7 +86,7 @@ asyncio.run(check())
 
 需要 Docker Engine、Compose v2、可用的镜像源和依赖下载环境。仅在隔离且受信任的 Docker 主机试跑。[应用 Compose](../docker-compose.yml) 固定了容器名和两个外部网络名，`-p` 只能隔离项目资源的一部分。Admin 挂载 Docker socket，所获权限很高。勿复用已有服务的网络、数据或生产密钥。
 
-1. 完成上面的环境准备，停止原生服务。以下脚本仅适用于刚生成的示例，将 Compose 配置与原生数据分离。
+1. 完成上面的环境准备，将[验证两个服务](#验证两个服务)的 Python 代码保存为 `.tmp/check.py`，供启动容器后运行。若已启动原生服务，先停止它们。以下脚本仅适用于刚生成的示例，将 Compose 配置与原生数据分离。
 
 ```bash
 uv run python - <<'PY'

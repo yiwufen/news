@@ -1,0 +1,29 @@
+name: 文档勘误
+description: 报告文档错误、遗漏或示例失效
+labels: [documentation]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        公开内容及附件请先脱敏，移除凭据、个人信息、未公开数据和生产日志。疑似安全问题请[私下报告](https://github.com/yiwufen/news/security/advisories/new)。
+  - type: input
+    id: location
+    attributes:
+      label: 文档位置与版本
+      description: 填写链接或文件路径、章节，以及查看的分支、commit 或发布版本。
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 现有问题与复现条件
+      description: 说明哪里有误。如命令或链接失效，请补充操作步骤、环境和可公开的实际结果。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期说明
+      description: 描述正确的内容或示例，以及读者按修改后的说明应该能完成什么。
+    validations:
+      required: true

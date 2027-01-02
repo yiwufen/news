@@ -1,0 +1,27 @@
+name: 功能建议
+description: 描述希望支持的新场景或行为
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        公开内容及附件请先脱敏，移除凭据、个人信息、未公开数据和生产日志。疑似安全问题请[私下报告](https://github.com/yiwufen/news/security/advisories/new)。
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景与当前限制
+      description: 说明希望完成的任务、涉及的组件和触发条件，提供最小使用示例。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为与验收标准
+      description: 说明在上述条件下应得到的结果，以及如何确认建议已实现。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案
+      description: 可补充当前的处理方式和它的限制。
