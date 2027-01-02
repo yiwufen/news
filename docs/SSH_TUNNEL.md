@@ -1,111 +1,39 @@
-# SSH 隧道访问指南
+# 主机访问和数据真源
 
-MCP 与 Admin 已有 Cloudflare Tunnel 公网入口；其余服务通过 SSH 隧道访问，不直接对外暴露端口。
+保留此文件名供旧链接使用。当前部署位于 NAT 后，日常发布由主机主动拉取，操作在主机本地或已获授权的私有管理通道中进行。旧云主机已退役。无需在公网开放 SSH、Bolt 或应用端口。
 
-## 前置条件
+## 服务访问
 
-```bash
-# SSH 别名配置 (~/.ssh/config)
-Host baidu
-    HostName 182.61.1.77
-    User deployer
-    Port 22
-```
+| 从哪里访问 | 地址和条件 |
+| --- | --- |
+| Agent 或运维浏览器 | 使用实例维护者提供的 HTTPS 域名。MCP 为 `/mcp`，Admin 为 `/admin/`，凭据见[接入说明](../README.md#连接现有服务) |
+| 共享入口网络 `edge-net` | `http://knowledge-mcp:8000/mcp`、`http://knowledge-admin:8001/api/v1/health`。同网络访问仍需遵循各接口鉴权 |
+| 独立入口项目 | [Cloudflared 和 Caddy](../deploy/infra/docker-compose.yml) 只加入 `edge-net`，隧道回源 `edge-caddy:80`。按实际域名配置[路由](../deploy/infra/Caddyfile)。`/health` 重写到 Admin 健康接口，不能验证 MCP |
+| 内部网络 `knowledge-net` | 应用用 `bolt://neo4j:7687` 访问图数据库。Neo4j 只加入此网，默认不映射宿主机端口 |
 
-## 服务隧道
+入口项目独立于应用发布。只改 Caddyfile 后在入口项目目录核实配置并重启 `edge-caddy`。变更 Compose 或隧道凭据后，用该项目自己的环境文件重新执行 `docker compose up -d`。普通容器 restart 不会重新读取环境文件。
 
-| 服务 | 隧道命令 | 本地地址 |
-|------|---------|---------|
-| MCP Server | `ssh -L 8000:172.20.0.3:8000 baidu` | `http://localhost:8000/mcp` |
-| Neo4j Browser | `ssh -L 17474:172.20.0.2:7474 baidu` | `http://localhost:17474` |
-| Neo4j Bolt | `ssh -L 17687:172.20.0.2:7687 baidu` | `bolt://localhost:17687` |
-| Admin | 无需隧道，公网访问 | `https://kg.yiyiyiwufeng.cn/admin`（Cloudflare Tunnel） |
+## Neo4j 诊断
 
-> 容器均在固定名外部网络 `knowledge-net`（网段 `172.20.0.0/16`）。容器 IP 在重建后会变化，查当前 IP：
-> ```bash
-> ssh baidu "docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' knowledge-mcp"
-> ssh baidu "docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' knowledge-neo4j"
-> ```
-> 若输出多个 IP，取 `172.20.0.x`（knowledge-net）那个；过渡期 neo4j 可能还挂着旧网络
-> `repo_knowledge-net`（`172.18.0.x`）的过渡桥，旧网络清理后消失。
+优先在主机执行 `docker exec -it knowledge-neo4j cypher-shell -u neo4j`，交互输入密码，先检查 `RETURN 1;` 和 `MATCH (n) RETURN labels(n), count(n);`。不要将密码放入命令、截图或工单。
 
-## 一键隧道（所有服务）
+仅当已有获批准的内网 SSH 别名，且管理主机可路由到容器地址时，才可临时转发。先在主机查当前地址，容器重建后重新查。
 
 ```bash
-ssh -L 8000:172.20.0.3:8000 \
-    -L 17474:172.20.0.2:7474 \
-    -L 17687:172.20.0.2:7687 \
-    baidu
+docker inspect -f '{{(index .NetworkSettings.Networks "knowledge-net").IPAddress}}' knowledge-neo4j
 ```
 
-## 数据真源（必读）
-
-**生产真源整套在远程，本地 `data/` 只是开发用的过期副本。** 本项目没有 MySQL/Postgres，关系存储是单个 SQLite 文件，与 Neo4j 同属远程生产环境：
-
-| 存储 | 位置 | 说明 |
-|------|------|------|
-| **关系库（SQLite）** | 远程 `knowledge-mcp`/`offline-new` 容器内 `/app/data/news.db` | 随 ingest 持续更新（最新写入见 `entities.updated_at`） |
-| **图库（Neo4j）** | 远程 `knowledge-neo4j` 容器 | 由同一套 pipeline 写入，与 SQLite 同源同步 |
-
-**本地 `data/news.db` 是某次开发遗留的旧快照，不可作为生产事实依据。** 它与远程 SQLite 的 `entity_id` 等主键**完全不重叠**（UUID 在每次新建实体时随机生成），用它对比远程 Neo4j 必然得到"对不上"的假象。
-
-### 何时必须用远程数据
-
-任何涉及"当前生产状态"的判断都必须基于远程，典型场景：
-
-- 对比 SQLite 与 Neo4j 的主键（`entity_id` / `cluster_id`）一致性
-- 验证图谱召回是否真的为 0（用本地 SQLite 的 id 喂给远程 Neo4j 必然空召回）
-- 核对 ingest 数据量、分类分布、边属性覆盖率等生产指标
-- 复现用户测试（findings）报告的问题
-
-### 同步本地数据为最新生产
-
-需要本地复现生产行为时，先把远程 SQLite 拉下来覆盖本地：
+在客户端设置 `MGMT_HOST` 为该别名、`GRAPH_IP` 为上一步结果，执行以下命令。打开 `http://127.0.0.1:17474`，连接 `bolt://127.0.0.1:17687`。用完按 Ctrl+C 关闭。
 
 ```bash
-# 1. 备份本地旧快照（以防误删）
-cp data/news.db data/news.db.local-snapshot-$(date +%Y%m%d)
-
-# 2. 从容器导出生产 SQLite
-ssh baidu "docker cp knowledge-mcp:/app/data/news.db /tmp/news_prod.db"
-
-# 3. 拉取并覆盖本地（注意：先 rm 避免 scp 增量覆盖异常）
-rm -f data/news.db && scp baidu:/tmp/news_prod.db data/news.db
-
-# 4. 清理远程临时文件
-ssh baidu "rm -f /tmp/news_prod.db"
+ssh -N -o ExitOnForwardFailure=yes \
+  -L "127.0.0.1:17474:${GRAPH_IP}:7474" \
+  -L "127.0.0.1:17687:${GRAPH_IP}:7687" "$MGMT_HOST"
 ```
 
-> 容器 IP 在容器重建后会变化，操作前用 `ssh baidu "docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' knowledge-neo4j"` 确认。
-> 隧道端口也要随之更新：`ssh -fN -L 17687:<当前neo4j容器IP>:7687 baidu`。
+## 数据真源与自检
 
-### 自检清单（对照远程前问自己）
-
-在用本地 `data/` 下任何结论前，先确认：
-
-- [ ] 这次判断是否依赖"当前生产数据"？若是 → 必须用远程，或先同步本地
-- [ ] 本地 `data/news.db` 的 `MAX(updated_at)` 是否接近今天？若不是 → 它就是旧的，结论不可外推到生产
-- [ ] 拿到"对不上/全 0"的结果时，先怀疑"输入数据源错了"，再怀疑"系统坏了"
-
-## Neo4j 连接配置
-
-打开 `http://localhost:17474`，使用：
-
-- **连接 URL**：`bolt://localhost:17687`
-- **用户名**：`neo4j`
-- **密码**：见 `.env` 中 `NEO4J_PASSWORD`
-
-## ZCode MCP 配置
-
-```json
-{
-  "mcpServers": {
-    "knowledge": {
-      "type": "url",
-      "url": "http://localhost:8000/mcp"
-    }
-  }
-}
-```
-
-> 使用前必须先开启 MCP 隧道。
+1. 先按[运行版本核验](../deploy/README.md#核实运行版本)记录版本、挂载、观测时间和数据更新时间。主库为该实例 `/app/data/news.db`（宿主机 `KNOWLEDGE_DIR/data/`），图数据来自同一实例的 Neo4j 命名卷。指标库、反馈库与 FAISS 索引另行保存。
+2. 核对实体 ID、事件簇、边覆盖率、召回以及离线进度时使用**同一环境、同一批次**的数据。不同建库过程的 ID 可能完全不同。空召回时先排除[数据源用错](design-issues/local-vs-prod-data-source.md)、卷挂错或图同步停滞。
+3. 独立复现优先用仓库 fixture。确需真实数据时先确认授权与脱敏范围，在源环境用 SQLite 一致性备份机制生成快照，记录时间、来源和校验值。禁止直接复制正在写入的 WAL 主库单文件，也不要覆盖开发库或上传原始快照。图库需单独备份，记录两侧时间差。
+4. 图库为空时先检查连接、卷和同步日志。增量处理可能不覆盖存量。确需重建时先备份，在隔离副本验证[同步实现](../src/knowledge_graph_sync.py)与数据规模，审批后再操作，并按同源 ID 抽查图节点与证据。

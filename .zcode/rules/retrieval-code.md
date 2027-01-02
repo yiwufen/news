@@ -44,13 +44,13 @@ uv run python scripts/eval_guard.py --run eval/run_latest.json
 当 fixture DB 或 golden 集有意更新后，需要重置基线：
 
 ```bash
-# 在真实库环境（远程）重生成 fixture
+# 在授权隔离快照环境中重生成 fixture，data/news.db 须与 golden 同源
 uv run python scripts/snapshot_eval_pair.py \
     --golden eval/golden_dataset_v3.json \
     --source-db data/news.db
 
 # 本地首跑并写入新基线
-uv run python scripts/eval_run.py --init-baseline
+uv run python scripts/eval_run.py --golden eval/golden_dataset_v3.json --init-baseline
 ```
 
 ### 门禁阈值
