@@ -159,3 +159,33 @@ def test_rate_limit_429_falls_back_to_retries_after_budget(monkeypatch) -> None:
         embedding.embed(["t0"])
     # 10 rate-limit cooldowns, then the ordinary 3-attempt backoff.
     assert sleeps == [RATE_LIMIT_COOLDOWN] * MAX_RATE_LIMIT_WAITS + [2.0, 4.0, 8.0]
+
+
+@pytest.mark.parametrize("data", [
+    None, {}, [], [{"index": 0, "embedding": [1]}],
+    [{"index": i, "embedding": [1]} for i in range(3)],
+    [{"index": 0, "embedding": [1]}, {"index": 0, "embedding": [2]}],
+    [{"index": 0, "embedding": [1]}, {"index": 2, "embedding": [2]}],
+    [{"index": 0, "embedding": [1]}, {"index": True, "embedding": [2]}],
+    *[[{"index": 0, "embedding": [1]}, {"index": 1, "embedding": value}]
+      for value in ([], [0, 2], [True], ["private-sentinel"], [float("nan")], [float("inf")], [None])],
+])
+def test_invalid_vectors_never_set_dimension(data, monkeypatch, caplog):
+    _install_transport(monkeypatch, lambda _: httpx.Response(
+        200, text=json.dumps({"data": data, "message": "private-sentinel"})))
+    provider = _make_embedding(monkeypatch)
+    with pytest.raises(RuntimeError, match="malformed") as error:
+        provider.embed(["a", "b"])
+    assert provider._dim is None
+    assert "private-sentinel" not in str(error.value) + caplog.text
+
+
+def test_dimension_change_rejected(monkeypatch):
+    responses = iter([[1, 2], [3]])
+    _install_transport(monkeypatch, lambda _: httpx.Response(
+        200, json={"data": [{"index": 0, "embedding": next(responses)}]}))
+    provider = _make_embedding(monkeypatch)
+    assert provider.embed(["a"]) == [[1, 2]]
+    with pytest.raises(RuntimeError, match="malformed"):
+        provider.embed(["b"])
+    assert provider.dim == 2

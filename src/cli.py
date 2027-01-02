@@ -382,6 +382,8 @@ def _progress_bar(done: int, total: int, width: int = 30) -> None:
 def cmd_run_offline(args: argparse.Namespace) -> None:
     """Internal: continuous offline loop (launched as subprocess by ``start``)."""
     _setup_child_logging("data/logs/offline.log")
+    # The HTTP client logs complete provider URLs at INFO.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     from src.pipeline.continuous import ContinuousPipeline
     from src.knowledge_base import KnowledgeUnitRepository
     from src.retrieval.indexing import KnowledgeIndexBuilder, try_create_vector_index
@@ -414,11 +416,17 @@ def cmd_run_offline(args: argparse.Namespace) -> None:
         print(json.dumps(payload, ensure_ascii=False), flush=True)
     else:
         print("Starting offline processing loop ...", flush=True)
-        while True:
-            result = pipeline.run(time_window=args.time_window or None, dry_run=False)
-            payload = asdict(result) if is_dataclass(result) else result
-            print(json.dumps(payload, ensure_ascii=False), flush=True)
-            time.sleep(args.interval)
+        from src.offline_health import OfflineMonitor, active_monitor
+
+        token = active_monitor.set(OfflineMonitor(args.db))
+        try:
+            while True:
+                result = pipeline.run(time_window=args.time_window or None, dry_run=False)
+                payload = asdict(result) if is_dataclass(result) else result
+                print(json.dumps(payload, ensure_ascii=False), flush=True)
+                time.sleep(args.interval)
+        finally:
+            active_monitor.reset(token)
 
 
 # ---------------------------------------------------------------------------

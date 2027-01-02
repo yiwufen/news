@@ -914,7 +914,7 @@ class EventMerger:
                 self._embedding_cache[unit.ku_id] = vectors[0]
                 return vectors[0]
         except Exception:
-            logger.warning("Failed to embed KU %s", unit.ku_id, exc_info=True)
+            logger.warning("Failed to embed KU %s", unit.ku_id)
         return None
 
     def _get_representative_embedding(self, cluster: EventCluster) -> list[float] | None:

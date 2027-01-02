@@ -84,6 +84,7 @@ class ProcessingSummary(BaseModel):
 
 class PipelineServiceStatus(BaseModel):
     running: bool
+    detection_available: bool = True
     pid: int | None = None
     started_at: str | None = None
     command: list[str] | None = None

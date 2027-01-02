@@ -6,8 +6,11 @@ Detail endpoints load the full `payload` JSON column.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Any
+
+from src.offline_health import invalid_epoch_sql
 
 
 def _connect(db_path: str) -> sqlite3.Connection:
@@ -247,6 +250,24 @@ def paginated_articles(
         return total, [dict(r) for r in rows]
 
 
+def _safe_processing_error(message: str | None) -> str | None:
+    """Old rows may contain complete HTTP errors. Only return known labels."""
+    if message is None:
+        return None
+    if not isinstance(message, str):
+        return "processing failed"
+    message = message[:2048].lower()
+    stage = next((s for s in ("extract", "entity enhancement", "resolve", "cluster", "save", "index")
+                  if message.startswith(s)), "processing")
+    reason = re.search(r"(?:embedding:|llm:)?(?:auth_40[13]|quota_429|malformed|upstream|failure)", message)
+    if reason:
+        return f"{stage} failed: {reason[0]}"
+    code = re.search(r"\b(401|403|429)\b", message)
+    if code:
+        return f"{stage} failed: " + ("quota_429" if code[0] == "429" else "auth_" + code[0])
+    return f"{stage} failed"
+
+
 def paginated_processing_log(
     db_path: str,
     page: int,
@@ -266,7 +287,7 @@ def paginated_processing_log(
             """,
             [page_size, offset],
         ).fetchall()
-        return total, [dict(r) for r in rows]
+        return total, [{**dict(r), "error_message": _safe_processing_error(r["error_message"])} for r in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -530,18 +551,16 @@ def get_article_time_range(db_path: str) -> dict[str, str | None]:
 
 def get_processing_summary(db_path: str) -> dict[str, Any]:
     with _connect(db_path) as conn:
-        total = conn.execute("SELECT COUNT(*) AS cnt FROM knowledge_processing_log WHERE status = 'processed'").fetchone()["cnt"]
-        failed = conn.execute("SELECT COUNT(*) AS cnt FROM knowledge_processing_log WHERE status = 'failed'").fetchone()["cnt"]
-        pending = conn.execute("SELECT COUNT(*) AS cnt FROM knowledge_processing_log WHERE status = 'pending'").fetchone()["cnt"]
-        last = conn.execute(
-            "SELECT updated_at FROM knowledge_processing_log WHERE status = 'processed' ORDER BY updated_at DESC LIMIT 1"
-        ).fetchone()
-        return {
-            "total_processed": total,
-            "total_failed": failed,
-            "total_pending": pending,
-            "last_processed_at": last["updated_at"] if last else None,
-        }
+        row = conn.execute(f"""
+            SELECT count(*) FILTER (WHERE l.status = 'success') AS total_processed,
+                   count(*) FILTER (WHERE l.status = 'failed') AS total_failed,
+                   count(*) FILTER (WHERE l.status = 'pending') AS total_pending,
+                   CASE WHEN count(*) FILTER (WHERE l.status = 'success'
+                            AND {invalid_epoch_sql("unixepoch(l.updated_at)")}) = 0
+                        THEN max(datetime(l.updated_at)) FILTER (WHERE l.status = 'success') END AS last_processed_at
+              FROM news_articles a JOIN knowledge_processing_log l ON l.doc_id = a.doc_id
+        """).fetchone()
+        return dict(row)
 
 
 # ---------------------------------------------------------------------------

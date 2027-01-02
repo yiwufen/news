@@ -32,6 +32,7 @@ from src.knowledge_base import (
 )
 from src.knowledge_extractor import KnowledgeExtractor
 from src.knowledge_graph_sync import KnowledgeGraphSync
+from src.offline_health import TRIP_THRESHOLD, BreakerState, active_monitor, category, observe
 from src.pipeline.circuit_breaker import CircuitBreaker, CircuitOpenError
 from src.retrieval.indexing import KnowledgeIndexBuilder
 
@@ -86,6 +87,8 @@ class ContinuousRunResult:
     knowledge_units_saved: int = 0
     entities_saved: int = 0
     clusters_saved: int = 0
+    documents_succeeded: int = 0
+    circuit_breaker: BreakerState = field(default_factory=BreakerState)
 
 
 class ContinuousPipeline:
@@ -130,7 +133,7 @@ class ContinuousPipeline:
         # consecutive enhancement-API failures (e.g. offline-LLM quota
         # exhausted) to stop a cascading outage from producing half-baked,
         # unmatchable entities — the 2026-05 duplicate-entity root cause.
-        self._circuit_breaker = CircuitBreaker(failure_threshold=5)
+        self._circuit_breaker = CircuitBreaker(failure_threshold=TRIP_THRESHOLD)
         self._master_index = (
             master_index
             if master_index is not None
@@ -216,6 +219,23 @@ class ContinuousPipeline:
         on_progress: Callable[[int, int], None] | None = None,
     ) -> ContinuousRunResult:
         logger.info(f"Starting pipeline run (time_window={time_window}, dry_run={dry_run})")
+        monitor = active_monitor.get()
+        breaker = self._circuit_breaker
+        if monitor:
+            monitor.state.processing = True
+            monitor.publish(breaker.snapshot(), force=True)
+        if breaker.is_tripped:
+            self._warn_halted()
+            if monitor:
+                monitor.complete(breaker.snapshot(), 0, 0)
+            return ContinuousRunResult(
+                nodes_created=0,
+                edges_created=0,
+                errors=["[circuit_breaker] run halted"],
+                circuit_breaker=breaker.snapshot(),
+            )
+
+        succeeded = 0
         all_errors: list[str] = []
         all_units: list[KnowledgeUnit] = []
         total_nodes = 0
@@ -235,12 +255,6 @@ class ContinuousPipeline:
             time_window=time_window,
             incremental=self.incremental,
         ):
-            # If the circuit breaker tripped on a previous batch, stop
-            # processing further batches — the enhancement API is down and
-            # continuing would only produce half-baked, unmatchable entities.
-            if self._circuit_breaker.is_tripped:
-                break
-
             batch_count += 1
             logger.debug(f"Processing batch {batch_count} with {len(batch)} documents")
 
@@ -258,21 +272,6 @@ class ContinuousPipeline:
                         dry_run=dry_run,
                     )
                 except CircuitOpenError:
-                    # Breaker tripped mid-document: stop this run to avoid
-                    # cascading dirty data. Failed docs remain pending and are
-                    # retried on the next run after the API recovers.
-                    logger.error(
-                        "Circuit breaker tripped after %d consecutive "
-                        "enhancement failures; aborting run to prevent "
-                        "cascading dirty data. Check enhancement API "
-                        "(LLM quota / embedding service) and restart after "
-                        "recovery.",
-                        self._circuit_breaker.consecutive_failures,
-                    )
-                    all_errors.append(
-                        "[circuit_breaker] consecutive enhancement failures "
-                        "exceeded threshold; run aborted"
-                    )
                     break
                 context.results.append(result)
 
@@ -285,6 +284,14 @@ class ContinuousPipeline:
                 # 收集错误
                 if result.error_message:
                     all_errors.append(f"[{document.doc_id}] {result.error_message}")
+                if monitor:
+                    monitor.publish(breaker.snapshot())
+                if breaker.is_tripped:
+                    break
+
+            if breaker.is_tripped:
+                self._warn_halted()
+                all_errors.append("[circuit_breaker] run halted")
 
             # 后处理：图同步
             if not dry_run and self.graph_enabled and self.graph_sync:
@@ -320,6 +327,7 @@ class ContinuousPipeline:
                     for r in context.results
                 ]
                 self.log_repo.log_batch(log_records)
+                succeeded += sum(r.status == "success" for r in context.results)
                 if any(
                     r.status in ("success", "partial")
                     and (r.units or r.entities or r.clusters)
@@ -330,9 +338,11 @@ class ContinuousPipeline:
                     except Exception as exc:
                         logger.warning("Failed to bump corpus_version after batch: %s", exc)
 
-            docs_done += len(batch)
+            docs_done += len(context.results)
             if on_progress:
                 on_progress(docs_done, total)
+            if breaker.is_tripped:
+                break
 
         # Prune orphan Entity nodes: SQLite-side entity merges delete
         # duplicate rows but the graph kept the old entity_id nodes,
@@ -341,7 +351,7 @@ class ContinuousPipeline:
         # truth once per run (orphans only accrue from merges, so a
         # per-run cadence is sufficient and cheap). Note this runs
         # after all batches so live_ids reflect the final DB state.
-        if not dry_run and self.graph_enabled and self.graph_sync:
+        if not dry_run and not breaker.is_tripped and self.graph_enabled and self.graph_sync:
             try:
                 live_ids = self.entity_repo.get_all_ids()
                 name_to_live_id = self.entity_repo.get_name_to_id()
@@ -382,6 +392,8 @@ class ContinuousPipeline:
             nodes_created=total_nodes,
             edges_created=total_edges,
             errors=all_errors,
+            documents_succeeded=succeeded,
+            circuit_breaker=breaker.snapshot(),
             knowledge_units_extracted=len(all_units),
             knowledge_units_saved=len(all_units) if not dry_run else 0,
             entities_saved=total_entities_saved if not dry_run else 0,
@@ -393,7 +405,17 @@ class ContinuousPipeline:
         )
         if all_errors:
             logger.warning(f"Pipeline completed with {len(all_errors)} errors")
+        if monitor:
+            monitor.complete(result.circuit_breaker, succeeded, result.knowledge_units_saved)
         return result
+
+    def _warn_halted(self) -> None:
+        breaker = self._circuit_breaker.snapshot()
+        logger.warning(
+            "Offline circuit breaker tripped: %d consecutive failures (%s). "
+            "Processing halted. Repair the dependency, then restart ingestion.",
+            breaker.consecutive_failures, breaker.last_reason,
+        )
 
     def _backfill_announcement_entity_identifiers(
         self,
@@ -489,10 +511,13 @@ class ContinuousPipeline:
             )
             units = self.extractor.extract(document, entity_context=entity_context)
             result.units = units
+            if getattr(self.extractor, "enable_llm", True):
+                observe("llm", "ok")
         except Exception as exc:
+            observe("llm", category(exc))
             result.failed_stage = "extract"
-            result.error_message = f"extract failed: {exc}"
-            logger.error(f"[{document.doc_id}] Extract failed: {exc}")
+            result.error_message = f"extract failed: {category(exc)}"
+            logger.error("[%s] %s", document.doc_id, result.error_message)
             return result
 
         if not units:
@@ -568,18 +593,25 @@ class ContinuousPipeline:
             # An enhancement dependency (description/alias/embedding) failed.
             # Fail-fast: mark the document failed and count towards the
             # circuit breaker so a sustained outage trips it.
-            self._circuit_breaker.record_failure(str(exc))
+            status = category(exc)
+            self._circuit_breaker.record_failure(role=exc.role, status=status)
+            observe(exc.role, status)
+            # Resolution mutates the shared cache before all enhancements
+            # finish. Discard unpublished entities before retrying another doc.
+            context.entities_cache.clear()
+            if not self._circuit_breaker.is_tripped:
+                context.entities_cache.update((e.entity_id, e) for e in self.entity_repo.get_all())
             result.failed_stage = "resolve"
-            result.error_message = f"entity enhancement failed (fail-fast): {exc}"
+            result.error_message = f"entity enhancement failed (fail-fast): {exc.role}:{status}"
             logger.error(
-                f"[{document.doc_id}] Enhancement fail-fast: {exc} "
+                f"[{document.doc_id}] Enhancement fail-fast: {exc.role}:{status} "
                 f"(consecutive failures: {self._circuit_breaker.consecutive_failures})"
             )
             return result
         except Exception as exc:
             result.failed_stage = "resolve"
-            result.error_message = f"resolve failed: {exc}"
-            logger.error(f"[{document.doc_id}] Resolve failed: {exc}")
+            result.error_message = f"resolve failed: {category(exc)}"
+            logger.error("[%s] %s", document.doc_id, result.error_message)
             return result
 
         # Stage 3: Assign Clusters (defer persist until KUs are saved)
@@ -598,8 +630,8 @@ class ContinuousPipeline:
                 context.clusters_cache[cluster.cluster_id] = cluster
         except Exception as exc:
             result.failed_stage = "cluster"
-            result.error_message = f"cluster failed: {exc}"
-            logger.error(f"[{document.doc_id}] Cluster failed: {exc}")
+            result.error_message = f"cluster failed: {category(exc)}"
+            logger.error("[%s] %s", document.doc_id, result.error_message)
             return result
 
         # Stage 4: Persist KUs, entities, clusters in a single transaction
@@ -619,8 +651,8 @@ class ContinuousPipeline:
                     conn.close()
             except Exception as exc:
                 result.failed_stage = "save"
-                result.error_message = f"save failed: {exc}"
-                logger.error(f"[{document.doc_id}] Save failed: {exc}")
+                result.error_message = f"save failed: {category(exc)}"
+                logger.error("[%s] %s", document.doc_id, result.error_message)
                 return result
 
         # Stage 5: Index
@@ -629,8 +661,9 @@ class ContinuousPipeline:
             try:
                 self.index_builder.build_for_units(clustered_units)
             except Exception as exc:
-                indexing_error = f"index failed: {exc}"
-                logger.error(f"[{document.doc_id}] Index failed: {exc}")
+                reason = category(exc)
+                indexing_error = f"index failed: {reason}"
+                logger.error("[%s] %s", document.doc_id, indexing_error)
 
         # 确定最终状态
         # 索引失败不影响文档处理成功状态，因为知识单元已成功保存
