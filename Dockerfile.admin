@@ -4,8 +4,8 @@
 FROM node:20-alpine AS frontend-builder
 
 WORKDIR /app/frontend
-COPY frontend/package.json frontend/package-lock.json* ./
-RUN npm install
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
 COPY frontend/ .
 RUN npm run build
 # Output: /app/frontend/dist/
@@ -16,10 +16,10 @@ RUN npm run build
 FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim AS builder
 
 WORKDIR /app
-# uv.lock + --frozen keeps the image pinned to the tested dependency set
+# uv.lock + --locked keeps the image pinned to the tested dependency set
 # (see Dockerfile for the mcp 2.0.0 incident this prevents).
 COPY pyproject.toml uv.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --locked --no-dev --no-install-project
 COPY src/ src/
 COPY collectors/ collectors/
 
