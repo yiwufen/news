@@ -24,10 +24,8 @@
 
 ## 认证
 
-- 使用 Bearer Token 认证，token 从环境变量 `ADMIN_TOKEN` 读取
-- 所有 `/api/v1/` 路由默认需要认证，健康检查端点除外
-- 请求头：`Authorization: Bearer <token>`
-- Token 未配置时（本地开发），跳过认证检查但不打印敏感数据
+- 健康检查、账号登录和令牌刷新不要求现有 Bearer。受保护接口使用 `Authorization: Bearer <access_token>`。
+- 配置了 `ADMIN_TOKEN` 时，它还可作为超级管理员 Bearer，并在无用户时初始化 admin。未配置不会跳过鉴权。见[本地验证](../../docs/local-check.md)。
 
 ## CORS
 
@@ -47,25 +45,7 @@
 
 ### 容器策略
 
-admin 容器负责数据读写操作（Phase 1 只读，Phase 2 写入），数据卷以读写方式挂载。
-
-在 `docker-compose.yml` 中新增 `admin` 服务：
-
-```yaml
-admin:
-  build:
-    context: .
-    dockerfile: Dockerfile.admin
-  container_name: knowledge-admin
-  restart: unless-stopped
-  env_file: /home/deployer/knowledge/.env
-  volumes:
-    - /home/deployer/knowledge/data:/app/data
-  networks:
-    - knowledge-net
-  depends_on:
-    - mcp
-```
+以 [Compose](../../docker-compose.yml) 为准，Admin 接入两个网络，挂载可写数据目录和 Docker socket。按[部署手册](../../deploy/README.md)配置目录和凭据。
 
 ### Dockerfile.admin
 
@@ -78,10 +58,7 @@ admin:
 
 ### 管线状态
 
-管线状态（fetch/offline 进程）通过宿主机的 PID 文件和 Docker API 获取，不在 admin 容器内直接管理。具体方案：
-- 容器状态（mcp、neo4j）：通过 Docker Engine API 查询
-- systemd 服务（ingestion）：通过 SSH 远程命令或专用 API 端点查询
-- 本地开发：复用 `process_manager.py` 的 PID 文件机制
+[进程检测](../../src/admin/container_status.py)使用 Docker socket 或本地 PID 文件。进程存在不代表有处理进展，参见[离线健康诊断](../../docs/offline-pipeline-health.md)。
 
 ### Caddy 路由
 
@@ -99,7 +76,7 @@ Caddy 配置新增 `/admin` 路由指向 admin 容器。
 
 1. 后端先行：先实现 API 端点，用 curl / Swagger UI 验证
 2. 前端对接：API 稳定后再开发前端页面
-3. 本地开发：后端 `uv run uvicorn src.admin.app:app --reload`，前端 `cd frontend && npm run dev`
+3. 本地开发：按[本地验证](../../docs/local-check.md)启动后端工厂与 Vite
 4. 提交前：`uv run pyright src/admin/` 确保类型检查通过
 
 ## Phase 2 写入操作约束

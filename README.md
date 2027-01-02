@@ -20,49 +20,40 @@
 
 ---
 
-## Why This Exists
+从新闻、公告等原始文档抽取可回溯的知识单元（KnowledgeUnit），归一实体、合并事件簇，再通过 MCP 向 Agent 提供证据、关系和行情。调用方负责分析和判断。
 
-金融信息散落在新闻、公告、研报等多个渠道，AI Agent 无法直接消费原始文本。本项目将原始消息加工为 **结构化、可溯源、可检索的知识层**，通过 MCP (Model Context Protocol) 协议对外暴露，让 AI Agent 能像查询数据库一样精准检索金融事件、实体关系和时间线。
+| 需求 | 从哪里开始 |
+| --- | --- |
+| 已有服务地址，只想接入 Agent | [连接现有服务](#连接现有服务) |
+| 在干净检出上验证 API | [本地开发](#本地开发)，无需 Docker、外部 API 密钥或生产数据 |
+| 在自己的机器运行三项服务 | [自行部署](#自行部署)，维护已有主机见[发布与回滚](deploy/README.md) |
+| 修改代码或查阅设计背景 | [文档导航](docs/README.md) · [项目规范](docs/SHARED_RULES.md) |
 
-**核心价值**：不是又一个搜索引擎，而是一个让 AI Agent 拥有"金融记忆"的知识底座。
+## 连接现有服务
 
----
-
-## Quick Start — 接入 MCP 服务
-
-项目以 MCP Server 形式提供服务，任何支持 MCP 协议的 AI Agent 均可直接接入。
-
-### 服务地址
-
-```
-https://kg.yiyiyiwufeng.cn/mcp
-```
-
-协议：**Streamable HTTP**（MCP 2024-11-05），无需 API Key。
-
-> 入口经 Cloudflare Tunnel（自动 HTTPS）回源服务器，服务器不开放公网 Web 端口。
-
-### ZCode 接入
-
-在 ZCode 配置中添加 MCP server：
+项目的 **Streamable HTTP** 入口为 `https://kg.yiyiyiwufeng.cn/mcp`。可用性和当前访问策略请向实例维护者确认。ZCode 连接示例如下，若要求鉴权，另在客户端私密配置中设置请求头。连接后先初始化，再调用 `tools/list`。
 
 ```json
 {
   "mcpServers": {
-    "knowledge": {
-      "type": "url",
-      "url": "https://kg.yiyiyiwufeng.cn/mcp"
-    }
+    "knowledge": {"type": "url", "url": "https://kg.yiyiyiwufeng.cn/mcp"}
   }
 }
 ```
 
-### 可用工具
+同一受信任的 `edge-net` 上可使用 `http://knowledge-mcp:8000/mcp`。
 
-| 工具 | 用途 |
-|------|------|
-| `search_knowledge` | 检索实体、事件和关系。返回知识单元、实体画像、事件聚类和图谱概览 |
-| `expand_graph_detail` | 展开图谱聚类的完整节点/边/路径详情 |
+- 服务端设置了 `MCP_API_KEY` 或 `MCP_API_KEYS` 时，请求需带 `Authorization: Bearer <分配的密钥>`。配置同时保护 `/mcp` 和 `/api/sync/v1`。两者均为空会关闭此鉴权，仅适用于隔离开发。
+- 多调用方用 `MCP_API_KEYS` 配置 JSON 对象，例 `{"reader":{"key":"<独立密钥>","rps":2,"burst":4}}`。单密钥可并存。格式错误会导致鉴权配置加载失败。密钥只存入客户端的私密配置，Admin 凭据另行管理。
+- 返回 401 时检查密钥和请求头。收到 429 时降低调用频率。工具参数和返回结构以 [MCP 注册实现](src/mcp_server.py) 和实例返回的 schema 为准。
+
+| 工具 | 典型输入与结果 |
+| --- | --- |
+| `search_knowledge` | `entities` 和查询意图，返回知识单元、实体、事件簇和图谱摘要 |
+| `expand_graph_detail` | 传上一步返回的 `cluster_ids`，展开节点、边与路径 |
+| `search_stocks` | 用 `query` 搜索名称或代码，先从候选项中确认 `secid` |
+| `get_stock_quotes` | `symbols`（最多 50 个），检查 `market_time`、`stale` 和未解析项 |
+| `get_stock_history` | 单个 `symbol` 和可选起止日期，返回前复权日 K 线，每次最多 500 条 |
 
 ### 工具调用示例
 
@@ -94,7 +85,7 @@ https://kg.yiyiyiwufeng.cn/mcp
 {
   "entities": ["宁德时代"],
   "intent": "EVENT_ANALYSIS",
-  "event_types": ["企业并购/重组", "供应链中断/调整"]
+  "event_types": ["restructuring", "investment"]
 }
 ```
 
@@ -123,25 +114,43 @@ https://kg.yiyiyiwufeng.cn/mcp
 > 例如查「恒大集团的债务风险」用 `ENTITY_OVERVIEW` + `event_types=["债务违约","监管处罚/合规调查"]`；
 > 查担保关系用 `RELATIONSHIP_QUERY`（图谱 expand 接口仍提供担保链/循环担保分析）。
 
-### 注意事项
+实体名称优先使用中文，常见英文简称也能解析。知识库按离线处理进度更新，行情由独立数据源提供。留意返回的降级标记和数据时间。
 
-- 实体名称必须使用中文（如「比亚迪」「宁德时代」），不支持英文简称
-- 知识库主要覆盖中国 A 股和港股上市公司、主要金融机构及宏观经济实体
-- 实体不在知识库中时返回空结果（不报错）
-- 单次 `search_knowledge` 最多返回 `top_k` 条（上限 100）
+## 本地开发
 
-### 服务限制
+在独立、全新检出中安装 uv 和 Python 3.13，从仓库根目录执行。安装依赖需要网络或已预热的缓存。使用未导出同名密钥、数据库路径和代理配置的终端，避免环境变量覆盖示例。
 
-当前服务器为个人低配实例（**2Mbps 带宽 / 4GB 内存**），知识库时间范围[2026/5/24:]使用时请注意：
+```bash
+uv sync --frozen
+```
 
-- **响应较慢**：首次调用可能需 5-15 秒，冷启动和带宽瓶颈是主要原因
-- **并发能力有限**：不建议多客户端同时高频调用，容易出现超时
-- **数据增量更新**：知识库通过离线管线持续更新，非实时数据
-- **可用性不保证**：个人服务器，无 SLA，可能因维护或网络原因暂时不可用
+按[本地验证步骤](docs/local-check.md)从 [`.env.example`](.env.example) 创建隔离的根目录 `.env` 和可写的 `data/`。两个终端分别启动 MCP 和 Admin API。
 
-如有频繁使用需求，建议自行部署（参考下方 Development → Docker）。
+```bash
+uv run --env-file .env knowledge-cli serve --host 127.0.0.1 --port 8000
+uv run --env-file .env uvicorn src.admin.app:create_app --factory --host 127.0.0.1 --port 8001
+```
 
----
+第三个终端按[工具发现与登录检查](docs/local-check.md#验证两个服务)验证五个工具、SQLite 和受保护的 Admin 接口。新库没有新闻数据。可浏览 `http://127.0.0.1:8001/api/docs`，前端另行启动。结束后两个服务分别按 Ctrl+C。
+
+提交前在 Linux 或 WSL 中用独立的 Linux 虚拟环境运行以下检查。Windows 原生可验证 API，完整测试和类型检查涉及 `fcntl`、`os.killpg` 等 POSIX 接口。检索改动另按[共享规范第 8 节](docs/SHARED_RULES.md)运行回归门禁。
+
+```bash
+uv run pytest
+uv run pyright .
+```
+
+## 自行部署
+
+按 [Compose 安装步骤](docs/local-check.md#使用-compose)准备独立 Docker 环境、两个外部网络 `knowledge-net` 和 `edge-net`、`KNOWLEDGE_DIR/.env` 与 `KNOWLEDGE_DIR/data/`。应用栈含 Neo4j、MCP 和内嵌前端的 Admin，默认无宿主机端口。入口代理、抓取和知识化进程单独管理，详见[运维手册](deploy/README.md)。
+
+| 使用范围 | 必填配置或外部依赖 |
+| --- | --- |
+| MCP 与 Admin API 自检 | 本文示例启用 `MCP_API_KEY`、`ADMIN_TOKEN`、`JWT_SECRET`。无用户时 `ADMIN_TOKEN` 初始化 `admin` 密码，并持续作为超级管理员 Bearer 凭据。留空不会开放受保护接口。未设置 `JWT_SECRET` 时进程重启会使旧 JWT 失效 |
+| Compose 和图谱 | 设置 `NEO4J_USER=neo4j`、强随机 `NEO4J_PASSWORD` 和 `NEO4J_URI=bolt://neo4j:7687`。原生开发使用可达的 Neo4j 地址。仅工具发现和 Admin 登录可跳过图服务 |
+| 采集、抽取和检索 | 抓取需访问上游数据源。抽取需有效的 `ANTHROPIC_API_KEY` 和兼容服务，可调整 `ANTHROPIC_API_BASE_URL`、`ANTHROPIC_MODEL`。图同步默认开启。查已有证据需先有已建库的数据 |
+| 可选检索增强 | 向量化配置 `OPENAI_EMBEDDING_API_KEY`、`OPENAI_EMBEDDING_BASE_URL`、`OPENAI_EMBEDDING_MODEL` 和 FAISS 索引。更换维度需重建索引。重排单独使用 `SILICONFLOW_API_KEY`。缺少对应配置时跳过相应增强 |
+| 行情与入口 | 实时行情、历史补全及在线消歧依赖外部行情源。只在另行启用 Cloudflare Tunnel 时需要 `TUNNEL_TOKEN` |
 
 ## Architecture
 
@@ -248,49 +257,6 @@ news/
 
 ---
 
-## Development
+## 权利声明
 
-```bash
-# Install
-git clone <repo-url> && cd news
-uv sync
-
-# Configure
-cp .env.example .env
-# Required: ANTHROPIC_API_KEY
-# Optional: NEO4J_PASSWORD, OPENAI_EMBEDDING_API_KEY, OPENAI_EMBEDDING_BASE_URL
-
-# Run tests
-uv run pytest
-
-# Type check
-uv run pyright .
-
-# Start MCP server locally
-uv run python -m src.cli serve --host 0.0.0.0 --port 8000
-```
-
-### Docker
-
-```bash
-docker network create knowledge-net      # One-time: shared external network
-docker compose up -d                     # Start MCP + Admin + Neo4j
-docker compose exec mcp python -m src.cli serve
-```
-
-> The ingress layer (Caddy + Cloudflare Tunnel) runs in a separate infra
-> compose (`deploy/infra/`) so app deploys never restart the shared proxy;
-> see `deploy/infra/docker-compose.yml` if you need it locally.
-
----
-
-## Documentation
-
-- [docs/SHARED_RULES.md](docs/SHARED_RULES.md) — Project authority & guardrails
-- [ZCODE.md](ZCODE.md) — ZCode entry point
-
----
-
-## License
-
-Private repository. All rights reserved.
+本仓库公开可见。All rights reserved. 复用、修改与再分发的授权范围由仓库所有者决定。
