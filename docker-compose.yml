@@ -20,9 +20,9 @@ services:
     build: .
     container_name: knowledge-mcp
     restart: unless-stopped
-    env_file: ${KNOWLEDGE_DIR:-/home/deployer/knowledge}/.env
+    env_file: ${KNOWLEDGE_DIR:-${NEWS_DEPLOY_ENV_DIR:-/home/deployer/knowledge}}/.env
     volumes:
-      - ${KNOWLEDGE_DIR:-/home/deployer/knowledge}/data:/app/data
+      - ${KNOWLEDGE_DIR:-${NEWS_DEPLOY_ENV_DIR:-/home/deployer/knowledge}}/data:/app/data
     networks:
       - knowledge-net
       - edge-net
@@ -49,12 +49,12 @@ services:
       dockerfile: Dockerfile.admin
     container_name: knowledge-admin
     restart: unless-stopped
-    env_file: ${KNOWLEDGE_DIR:-/home/deployer/knowledge}/.env
+    env_file: ${KNOWLEDGE_DIR:-${NEWS_DEPLOY_ENV_DIR:-/home/deployer/knowledge}}/.env
     environment:
       - ADMIN_TOKEN=${ADMIN_TOKEN:-}
       - JWT_SECRET=${JWT_SECRET:-}
     volumes:
-      - ${KNOWLEDGE_DIR:-/home/deployer/knowledge}/data:/app/data
+      - ${KNOWLEDGE_DIR:-${NEWS_DEPLOY_ENV_DIR:-/home/deployer/knowledge}}/data:/app/data
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - knowledge-net
