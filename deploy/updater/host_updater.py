@@ -21,12 +21,15 @@ import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -361,19 +364,78 @@ def sync_repo_before_deploy(app: AppConfig) -> None:
     git_out(app.repo_dir, "pull", "--ff-only", "origin", app.branch)
 
 
-def invoke_deploy(app: AppConfig, variables: dict[str, str]) -> None:
+def run_news_deploy(cmd: list[str], app: AppConfig, env: dict[str, str]) -> int:
+    """Supervise the News deploy and its pin writer as one cancellation group."""
+    terminated = False
+    group: int | None = None
+    forwarded = False
+
+    def request_termination(_signum: int, _frame: object) -> None:
+        nonlocal terminated, forwarded
+        terminated = True
+        if group is not None and not forwarded:
+            forwarded = True
+            with suppress(ProcessLookupError):
+                os.killpg(group, signal.SIGTERM)
+
+    # Install before spawning so SIGTERM during startup is observed too.
+    # Python only permits signal handlers in the main thread (the CLI path).
+    previous = None
+    if threading.current_thread() is threading.main_thread():
+        previous = signal.signal(signal.SIGTERM, request_termination)
+    try:
+        with subprocess.Popen(cmd, cwd=app.repo_dir, env=os.environ | env, start_new_session=True) as process:
+            group = process.pid
+            deadline = time.monotonic() + app.deploy_timeout_seconds
+            try:
+                while not terminated:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(cmd, app.deploy_timeout_seconds)
+                    try:
+                        code = process.wait(timeout=min(remaining, 0.25))
+                    except subprocess.TimeoutExpired:
+                        continue
+                    if not terminated:
+                        return code
+                raise SystemExit(128 + signal.SIGTERM)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit) as exc:
+                if not forwarded:
+                    forwarded = True
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                if not isinstance(exc, subprocess.TimeoutExpired):
+                    raise
+                raise RuntimeError("News deployment timed out. Inspect running roles and the persisted pin.") from None
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+def invoke_deploy(
+    app: AppConfig, variables: dict[str, str], extra_env: dict[str, str] | None = None,
+) -> None:
     cmd = [render_template(part, variables) for part in app.deploy_cmd]
-    extra_env = {k: render_template(v, variables) for k, v in app.deploy_env.items()}
+    if extra_env is None:
+        extra_env = {k: render_template(v, variables) for k, v in app.deploy_env.items()}
     log(f"[{app.name}] 执行部署命令：{' '.join(cmd)}")
-    res = run_cmd(
-        cmd,
-        cwd=app.repo_dir,
-        env=extra_env,
-        timeout=app.deploy_timeout_seconds,
-        capture_output=False,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"部署命令退出码 {res.returncode}")
+    if app.name == "news" and app.strategy == "branch-sha":
+        returncode = run_news_deploy(cmd, app, extra_env)
+    else:
+        returncode = run_cmd(
+            cmd,
+            cwd=app.repo_dir,
+            env=extra_env,
+            timeout=app.deploy_timeout_seconds,
+            capture_output=False,
+        ).returncode
+    if returncode != 0:
+        raise RuntimeError(f"部署命令退出码 {returncode}")
 
 
 def update_semver_tag_app(
@@ -470,6 +532,31 @@ def update_semver_tag_app(
     return AppResult(app.name, "updated", f"{current_tag or '<none>'} -> {selected_tag}（{selected_digest[:19]}...）")
 
 
+def news_release_env(app: AppConfig, variables: dict[str, str]) -> dict[str, str]:
+    """Keep the checked release, repo and selected env file consistent with deploy."""
+    env = {key: render_template(value, variables) for key, value in app.deploy_env.items()}
+    repo = app.repo_dir.absolute()
+    selected = app.env_file.absolute()
+    for key, expected in (("REPO_DIR", repo), ("ENV_FILE", selected)):
+        if key in env and repo / env[key] != expected:
+            raise ValueError(f"News deployment {key} conflicts with updater configuration.")
+        env[key] = str(expected)
+    tag = variables["tag"]
+    if "IMAGE_TAG" in env and env["IMAGE_TAG"] != tag:
+        raise ValueError("News deployment IMAGE_TAG conflicts with the requested release.")
+    env["IMAGE_TAG"] = tag
+    env["NEWS_DEPLOY_ENV_DIR"] = str(selected.parent)
+    return env
+
+
+def verify_news_release(app: AppConfig, env: dict[str, str]) -> bool:
+    result = run_cmd(
+        ["bash", "deploy/verify-release.sh", "--persisted", env["IMAGE_TAG"], env["REPO_DIR"], env["ENV_FILE"]],
+        cwd=app.repo_dir, env=env, timeout=90,
+    )
+    return result.returncode == 0
+
+
 def update_branch_sha_app(
     app: AppConfig,
     registry: RegistryClient,
@@ -489,6 +576,11 @@ def update_branch_sha_app(
     current_tag = env_vals.get(app.env_tag_key, "")
 
     if not force and current_tag == target_tag:
+        if app.name == "news":
+            env = news_release_env(app, {"tag": target_tag, "sha": target_sha, "branch": app.branch})
+            if not verify_news_release(app, env):
+                return AppResult(app.name, "failed", "News Admin/MCP readiness or persisted pin verification failed.")
+            return AppResult(app.name, "up_to_date", f"Verified running Admin and MCP at {target_tag}")
         return AppResult(app.name, "up_to_date", f"已是最新提交 {target_tag[:16]}")
 
     digests: dict[str, str] = {}
@@ -515,16 +607,12 @@ def update_branch_sha_app(
             f"将从 {current_tag or '<none>'} 更新到 {target_tag}（{primary_digest}）",
         )
 
+    variables = {"tag": target_tag, "sha": target_sha, "digest": primary_digest, "branch": app.branch}
+    env = news_release_env(app, variables) if app.name == "news" else None
     sync_repo_before_deploy(app)
-    invoke_deploy(
-        app,
-        {
-            "tag": target_tag,
-            "sha": target_sha,
-            "digest": primary_digest,
-            "branch": app.branch,
-        },
-    )
+    invoke_deploy(app, variables, env)
+    if env is not None and not verify_news_release(app, env):
+        return AppResult(app.name, "failed", "News deploy exited successfully, but the requested pin or running roles could not be verified.")
     return AppResult(app.name, "updated", f"{current_tag or '<none>'} -> {target_tag[:16]}")
 
 
