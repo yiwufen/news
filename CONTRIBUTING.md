@@ -52,7 +52,9 @@ lychee --offline --include-fragments --files-from .github/docs-link-inputs.txt
 
 按输出中的源文件和目标修正路径或锚点，注意大小写。新增现行手册时，将其加入[检查清单](.github/docs-link-inputs.txt)。两项必需 CI 对纯文档 PR 同样运行。若镜像构建失败，在失败的 Docker 步骤查看对应依赖安装或前端编译错误；PR 构建仅验证镜像，发布条件见 [CI 工作流](.github/workflows/ci.yml)。
 
-[Dependabot 配置](.github/dependabot.yml)每周检查根目录 uv、`frontend/` 的 npm 和 GitHub Actions。每个生态的常规版本更新合并为一组，最多同时打开一个版本更新 PR。逐组审查兼容性和 CI 结果。基础镜像与 Compose 镜像标签由维护者核对上游发行说明，单独修改对应 Dockerfile 或 Compose 文件并验证两个镜像构建。
+[Dependabot 配置](.github/dependabot.yml)每周检查根目录 uv、`frontend/` 的 npm 和 GitHub Actions。每个生态最多同时打开 3 个常规版本更新 PR，补丁和次版本各自分组，主版本按依赖单独提交。各类更新共享该生态的名额。优先处理安全修复，安全更新单独计数。
+
+合并前核对变更范围、独立评审结论和两项必需 CI。补丁检查回归结果，次版本按影响范围验证功能，主版本还需逐项核对迁移说明和调用兼容性。涉及 Admin 组件时实测页面和交互，涉及 MCP 时验证工具发现与调用。基础镜像与 Compose 镜像标签由维护者核对上游发行说明，单独修改对应 Dockerfile 或 Compose 文件并验证两个镜像构建。
 
 锁文件检查失败时先确认依赖声明是否有意变更。Python 在根目录运行 `uv lock`，单独更新包用 `uv lock --upgrade-package <包名>`。npm 在 `frontend/` 运行 `npm install --package-lock-only`，升级依赖时用 `npm install <包名>@<版本>`。核对清单及锁文件差异后重跑上述安装、构建和基础检查。Actions 的手动升级更新工作流中的 `uses` 引用。依赖升级与自动化配置分开提交。
 

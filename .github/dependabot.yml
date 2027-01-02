@@ -4,25 +4,37 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 1
+    open-pull-requests-limit: 3
     groups:
-      python:
+      python-patch:
         patterns: ["*"]
+        update-types: ["patch"]
+      python-minor:
+        patterns: ["*"]
+        update-types: ["minor"]
 
   - package-ecosystem: npm
     directory: /frontend
     schedule:
       interval: weekly
-    open-pull-requests-limit: 1
+    open-pull-requests-limit: 3
     groups:
-      admin-frontend:
+      admin-frontend-patch:
         patterns: ["*"]
+        update-types: ["patch"]
+      admin-frontend-minor:
+        patterns: ["*"]
+        update-types: ["minor"]
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 1
+    open-pull-requests-limit: 3
     groups:
-      actions:
+      actions-patch:
         patterns: ["*"]
+        update-types: ["patch"]
+      actions-minor:
+        patterns: ["*"]
+        update-types: ["minor"]
