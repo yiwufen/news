@@ -9,12 +9,15 @@ Uses OpenAI-compatible API configured via environment variables:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 import weakref
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import httpx
+
+from src.offline_health import InvalidEmbedding, category, observe
 
 if TYPE_CHECKING:
     from src.retrieval.resilience import OnlineCircuitBreaker
@@ -36,6 +39,21 @@ ONLINE_CONNECT_TIMEOUT = 2.0
 ONLINE_READ_TIMEOUT = 5.0
 ONLINE_MAX_RETRIES = 2  # 1 initial + 1 fast retry on transient 5xx/connect error
 ONLINE_RETRY_DELAY = 0.2
+
+
+def validate_vectors(vectors: list[list[float]], count: int, expected: int | None = None) -> int:
+    """Validate before caching, observing success, or feeding vectors into FAISS."""
+    if not isinstance(vectors, list) or len(vectors) != count or not vectors:
+        raise InvalidEmbedding()
+    for vector in vectors:
+        if not isinstance(vector, list) or not vector or (expected is not None and len(vector) != expected):
+            raise InvalidEmbedding()
+        expected = len(vector)
+        for value in vector:
+            # FAISS uses float32. Check the range before converting large JSON integers.
+            if type(value) not in (int, float) or abs(value) > 3.402823466e38 or not math.isfinite(value):
+                raise InvalidEmbedding()
+    return len(vectors[0])
 
 
 @runtime_checkable
@@ -138,6 +156,26 @@ class OpenAICompatEmbedding:
             )
         return vectors
 
+    def _decode(self, response: httpx.Response, count: int) -> list[list[float]]:
+        try:
+            body = response.json()
+        except (ValueError, RecursionError):
+            raise InvalidEmbedding() from None
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, list) or len(data) != count:
+            raise InvalidEmbedding()
+        ordered: list[list[float]] = [[] for _ in range(count)]
+        for row in data:
+            index = row.get("index") if isinstance(row, dict) else None
+            if type(index) is not int or not 0 <= index < count or ordered[index]:
+                raise InvalidEmbedding()
+            vector = row.get("embedding")
+            if not isinstance(vector, list) or not vector:
+                raise InvalidEmbedding()
+            ordered[index] = vector
+        self._dim = validate_vectors(ordered, count, self._dim)
+        return ordered
+
     def _embed_online(self, texts: list[str]) -> list[list[float]]:
         """Fail-fast online embedding with pooled keep-alive + circuit breaker."""
         from src.retrieval.resilience import parse_retry_after
@@ -238,14 +276,14 @@ class OpenAICompatEmbedding:
                     timeout=120,
                 )
                 resp.raise_for_status()
-                data = resp.json()["data"]
-                vectors = [
-                    d["embedding"] for d in sorted(data, key=lambda d: d["index"])
-                ]
-                if self._dim is None and vectors:
-                    self._dim = len(vectors[0])
+                vectors = self._decode(resp, len(texts))
+                observe("embedding", "ok")
                 return vectors
-            except (httpx.HTTPError, KeyError) as exc:
+            except InvalidEmbedding:
+                observe("embedding", "malformed")
+                raise
+            except httpx.HTTPError as exc:
+                observe("embedding", category(exc))
                 last_exc = exc
                 if (
                     isinstance(exc, httpx.HTTPStatusError)
@@ -274,7 +312,7 @@ class OpenAICompatEmbedding:
                     "Embedding attempt %d/%d failed: %s — retrying in %.1fs",
                     attempts,
                     retries,
-                    exc,
+                    category(exc),
                     delay,
                 )
                 time.sleep(delay)

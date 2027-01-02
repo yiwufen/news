@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Literal, cast
 from uuid import uuid4
 
+from src.offline_health import Role, category, observe
+
 if TYPE_CHECKING:
     from src.entity_master import EntityMasterIndex
     from src.retrieval.embedding import EmbeddingProvider
@@ -36,6 +38,20 @@ class EntityEnhancementError(RuntimeError):
     caller (pipeline) decide whether to record a circuit-breaker failure or
     retry.
     """
+
+    def __init__(self, message: str, *, role: Role = "embedding"):
+        super().__init__(message)
+        self.role: Role = role
+
+
+def _generate(generator: Any, *args: Any) -> Any:
+    try:
+        value = generator.generate(*args)
+    except Exception as exc:
+        raise EntityEnhancementError(f"LLM enhancement failed ({category(exc)})", role="llm") from exc
+    if getattr(generator, "enable", True):
+        observe("llm", "ok")
+    return value
 
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -1165,6 +1181,7 @@ class EntityResolver:
         for e in entities_cache.values():
             _index_entity(e)
 
+        enhanced = False
         for unit in units:
             for entity_ref in unit.entities:
                 # If the breaker has tripped on prior enhancement failures, stop
@@ -1293,6 +1310,9 @@ class EntityResolver:
                         entity_type=entity_ref.entity_type,
                         extra_candidates=ambiguous_master_candidates,
                     )
+                    if (len(candidates) > 1 and self._embedding_provider is not None
+                            and (unit.summary.strip() or any(e.text.strip() for e in unit.evidence))):
+                        enhanced = True
                     matched = self._select_match(
                         candidates,
                         unit_summary=unit.summary,
@@ -1359,20 +1379,19 @@ class EntityResolver:
                     nk = norm_cache[matched.entity_id]
                     # Generate description for new entity (fail-fast).
                     if self._description_generator and not matched.description:
-                        desc = self._description_generator.generate(
-                            matched.canonical_name,
+                        desc = _generate(
+                            self._description_generator, matched.canonical_name,
                             matched.entity_type or "",
                             matched.identifiers,
                             [unit.summary],
                         )
                         if desc:
                             matched.description = desc
-                        if self._circuit_breaker is not None:
-                            self._circuit_breaker.record_success()
+                        enhanced = enhanced or bool(getattr(self._description_generator, "enable", True))
                     # Generate aliases for new entity (fail-fast).
                     if self._alias_generator:
-                        generated = self._alias_generator.generate(
-                            matched.canonical_name,
+                        generated = _generate(
+                            self._alias_generator, matched.canonical_name,
                             matched.entity_type or "",
                             matched.identifiers,
                         )
@@ -1386,8 +1405,7 @@ class EntityResolver:
                                 matched.aliases.append(alias)
                                 if norm_alias and norm_alias != nk:
                                     alias_index.setdefault(norm_alias, []).append(matched.entity_id)
-                        if self._circuit_breaker is not None:
-                            self._circuit_breaker.record_success()
+                        enhanced = enhanced or bool(getattr(self._alias_generator, "enable", True))
                 else:
                     # Alias dedup + subsidiary alias pollution guard:
                     # never append a bare parent name onto a subsidiary entity.
@@ -1434,6 +1452,10 @@ class EntityResolver:
                 entity_ref.entity_type = matched.entity_type
                 touched_entities[matched.entity_id] = matched
 
+        # One completed enhancement sequence is a success. A description
+        # preceding a failed alias must not erase the failure streak.
+        if enhanced and self._circuit_breaker is not None:
+            self._circuit_breaker.record_success()
         resolved_entities = list(touched_entities.values())
         if persist:
             self.repository.save_batch(resolved_entities)
@@ -1504,11 +1526,13 @@ class EntityResolver:
         # EntityEnhancementError instead of silently picking candidates[0].
         all_texts = [ku_context] + candidate_texts
         try:
+            from src.retrieval.embedding import validate_vectors
+
             embeddings = self._embedding_provider.embed(all_texts)  # type: ignore[union-attr]
+            validate_vectors(embeddings, len(all_texts))
         except Exception as exc:
             raise EntityEnhancementError(
-                f"Embedding failed during disambiguation for "
-                f"{candidates[0].canonical_name!r}: {exc}"
+                f"Entity embedding failed ({category(exc)})"
             ) from exc
 
         ku_embedding = embeddings[0]
